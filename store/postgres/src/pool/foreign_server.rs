@@ -57,6 +57,22 @@ impl ForeignServer {
         Self::new(Shard::new(shard)?, postgres_url)
     }
 
+    /// Use `host` and `port`, where given, instead of the ones from the
+    /// connection string as the address other shards' databases connect to
+    /// through `postgres_fdw`. This matters when `graph-node` reaches a
+    /// database at an address that the databases themselves can't use, for
+    /// example a connection pooler or a private endpoint that only exists
+    /// in `graph-node`'s network
+    pub fn with_fdw_address(mut self, host: Option<&str>, port: Option<u16>) -> Self {
+        if let Some(host) = host {
+            self.host = host.to_string();
+        }
+        if let Some(port) = port {
+            self.port = port;
+        }
+        self
+    }
+
     pub fn new(shard: Shard, postgres_url: &str) -> Result<Self, anyhow::Error> {
         let config: Config = match postgres_url.parse() {
             Ok(config) => config,
@@ -244,5 +260,33 @@ impl ForeignServer {
             .map(|table| table.to_string())
             .collect::<Vec<_>>();
         Ok(different(existing, needed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fdw_address_overrides_connection() {
+        let url = "postgresql://graph:pw@client-endpoint:6432/graph";
+
+        let server = ForeignServer::new_from_raw("shard_1".to_string(), url).unwrap();
+        assert_eq!(
+            (server.host.as_str(), server.port),
+            ("client-endpoint", 6432)
+        );
+
+        let server = ForeignServer::new_from_raw("shard_1".to_string(), url)
+            .unwrap()
+            .with_fdw_address(Some("10.0.0.5"), Some(5432));
+        assert_eq!((server.host.as_str(), server.port), ("10.0.0.5", 5432));
+        assert_eq!(server.user, "graph");
+        assert_eq!(server.dbname, "graph");
+
+        let server = ForeignServer::new_from_raw("shard_1".to_string(), url)
+            .unwrap()
+            .with_fdw_address(Some("10.0.0.5"), None);
+        assert_eq!((server.host.as_str(), server.port), ("10.0.0.5", 6432));
     }
 }

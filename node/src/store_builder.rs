@@ -107,7 +107,11 @@ impl StoreBuilder {
         let servers = config
             .stores
             .iter()
-            .map(|(name, shard)| ForeignServer::new_from_raw(name.to_string(), &shard.connection))
+            .map(|(name, shard)| {
+                ForeignServer::new_from_raw(name.to_string(), &shard.connection).map(|server| {
+                    server.with_fdw_address(shard.fdw_host.as_deref(), shard.fdw_port)
+                })
+            })
             .collect::<Result<Vec<_>, _>>()
             .expect("connection url's contain enough detail");
         let servers = Arc::new(servers);

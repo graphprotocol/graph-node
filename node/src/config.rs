@@ -334,6 +334,15 @@ pub struct Shard {
     pub pool_size: PoolSize,
     #[serde(default = "PoolSize::five")]
     pub fdw_pool_size: PoolSize,
+    /// The host the other shards' databases connect to when they reach
+    /// this shard through `postgres_fdw`. Defaults to the host in
+    /// `connection`
+    #[serde(default)]
+    pub fdw_host: Option<String>,
+    /// The port that goes with `fdw_host`. Defaults to the port in
+    /// `connection`
+    #[serde(default)]
+    pub fdw_port: Option<u16>,
     #[serde(default)]
     pub replicas: BTreeMap<String, Replica>,
 }
@@ -343,6 +352,9 @@ impl Shard {
         ShardName::new(name.to_string()).map_err(|e| anyhow!(e))?;
 
         self.expand_connection(node)?;
+        if let Some(host) = &self.fdw_host {
+            self.fdw_host = Some(shellexpand::env(host)?.into_owned());
+        }
 
         if matches!(self.pool_size, PoolSize::None) {
             return Err(anyhow!("missing pool size definition for shard `{}`", name));
@@ -388,6 +400,8 @@ impl Shard {
             weight: opt.postgres_host_weights.first().cloned().unwrap_or(1),
             pool_size,
             fdw_pool_size: PoolSize::five(),
+            fdw_host: None,
+            fdw_port: None,
             replicas,
         })
     }
@@ -2245,6 +2259,34 @@ fdw_pool_size = [
         assert_eq!(shard.fdw_pool_size.size_for(&index, "ashard").unwrap(), 10);
         assert_eq!(shard.fdw_pool_size.size_for(&query, "ashard").unwrap(), 5);
         assert_eq!(shard.fdw_pool_size.size_for(&other, "ashard").unwrap(), 5);
+    }
+
+    #[test]
+    fn fdw_address() {
+        let node = NodeId::new("index_node_1").unwrap();
+        let mut shard = toml::from_str::<Shard>(
+            r#"
+            connection = "postgresql://graph:pw@client-endpoint:6432/graph"
+            pool_size = 10
+            fdw_host = "10.0.0.5"
+            fdw_port = 5432
+            "#,
+        )
+        .unwrap();
+        shard.validate("shard_1", &node).unwrap();
+        assert_eq!(shard.fdw_host.as_deref(), Some("10.0.0.5"));
+        assert_eq!(shard.fdw_port, Some(5432));
+
+        let mut shard = toml::from_str::<Shard>(
+            r#"
+            connection = "postgresql://graph:pw@client-endpoint/graph"
+            pool_size = 10
+            "#,
+        )
+        .unwrap();
+        shard.validate("shard_1", &node).unwrap();
+        assert_eq!(shard.fdw_host, None);
+        assert_eq!(shard.fdw_port, None);
     }
 
     #[test]
