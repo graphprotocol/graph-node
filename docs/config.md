@@ -99,6 +99,27 @@ time the configuration is changed to make sure that the connection pools
 are what is expected. Here, `$all_nodes` should be a list of all the node
 names that will use this configuration file.
 
+### Setting the `fdw_host`
+
+Each shard's database reaches the other shards' databases through
+`postgres_fdw`, and `graph-node` sets those connections up with the host and
+port from each shard's `connection`. If `graph-node` reaches a database at an
+address the databases themselves can't use, for example through a connection
+pooler or a private endpoint that exists only in `graph-node`'s network, set
+the address the databases should use with `fdw_host`, and `fdw_port` if the
+port differs:
+
+```toml
+[store.vip]
+connection = "postgresql://graph:${PGPASSWORD}@vip-endpoint:6432/graph"
+pool_size = 10
+fdw_host = "10.0.0.5"
+fdw_port = 5432
+```
+
+Both default to the host and port in `connection`. The user, password and
+database name always come from `connection`.
+
 ## Configuring Chains
 
 The `[chains]` section controls the providers that `graph-node`
