@@ -2,19 +2,10 @@ version: 2
 updates:
 
 - package-ecosystem: npm
-  # The pnpm workspace root; the integration test packages are its members.
-  directory: "/"
+  directory: tests/integration-tests
   schedule:
     interval: weekly
-  # Commit messages become `build(deps): ...`, a Conventional Commits title.
-  commit-message:
-    prefix: build
-    include: scope
   open-pull-requests-limit: 10
-  groups:
-    graph-tooling:
-      patterns:
-        - "*"
   allow:
     # We always want to test against the latest Graph CLI tooling: `graph-cli`,
     # `graph-ts`.
@@ -33,16 +24,28 @@ updates:
   # releases are yanked within days.
   cooldown:
     default-days: 7
-  # One PR for all crate updates. wasmtime keeps its own PR: it ships a major
-  # version monthly and some need code changes in runtime/, which would hold
-  # the rest back.
+  # Two PRs: one for crates that can change determinism or the Proof of
+  # Indexing, which needs a POI check before merging, and one for the rest.
+  # A crate joins the first group whose patterns match.
   groups:
+    poi-sensitive:
+      patterns:
+        - "alloy*"
+        - "wasmtime*"
+        - "wasm-instrument"
+        - "parity-wasm"
+        - "num-*"
+        - "bigdecimal"
+        - "sha2"
     dependencies:
       patterns:
         - "*"
-      exclude-patterns:
-        - "wasmtime*"
   ignore:
+  # Pinned on purpose (graph/Cargo.toml): later versions change the POI.
+  - dependency-name: bigdecimal
+  - dependency-name: num-bigint
+  - dependency-name: num-integer
+  - dependency-name: num-traits
   - dependency-name: hyper
     versions:
     - ">= 0.14.a, < 0.15"
@@ -84,9 +87,6 @@ updates:
     versions:
     - 1.0.48
     - 1.0.62
-  - dependency-name: num-bigint
-    versions:
-    - 0.4.0
   - dependency-name: postgres
     versions:
     - 0.19.0
@@ -159,30 +159,12 @@ updates:
     include: scope
   cooldown:
     default-days: 7
+  # Majors get their own PR: gnd-binary-build.yml runs only on release, so
+  # PR CI never exercises its actions.
   groups:
     actions:
       patterns:
         - "*"
-
-# The base images in docker/Dockerfile, pinned by digest.
-- package-ecosystem: docker
-  directory: "/docker"
-  schedule:
-    interval: weekly
-  commit-message:
-    prefix: build
-    include: scope
-  cooldown:
-    default-days: 7
-  groups:
-    base-images:
-      patterns:
-        - "*"
-
-- package-ecosystem: rust-toolchain
-  directory: "/"
-  schedule:
-    interval: weekly
-  commit-message:
-    prefix: build
-    include: scope
+      update-types:
+        - minor
+        - patch
