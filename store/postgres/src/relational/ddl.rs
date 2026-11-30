@@ -79,10 +79,12 @@ impl Table {
         } else {
             BLOCK_RANGE_COLUMN
         };
+        let causality_region = self.has_causality_region.then_some(CAUSALITY_REGION_COLUMN);
         let data_cols = self.columns.iter().map(|col| col.name.as_str());
         iter::once(VID_COLUMN)
-            .chain(data_cols)
             .chain(iter::once(block_column))
+            .chain(causality_region)
+            .chain(data_cols)
     }
 
     // Changes to this function require changing `column_names`, too
