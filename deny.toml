@@ -1,16 +1,7 @@
-[graph]
-all-features = false
-no-default-features = false
-
 [advisories]
-version = 2
-yanked = "warn"
 ignore = [
     # Unmaintained, no drop-in replacement
     { id = "RUSTSEC-2022-0061", reason = "parity-wasm is unmaintained; graph-runtime-wasm uses it directly to parse modules and inject gas, replacing it needs a code change" },
-    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; compile-time proc macro pulled in by alloy-primitives and syn-solidity, latest alloy-core still depends on it" },
-    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained; pulled in by serde_yaml 0.9, replacing it is a code change across several crates" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained; pulled in by object_store 0.14.2, the latest release" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (informational, no vulnerability); a direct dependency used throughout the codebase" },
     # Not applicable
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing side channels only matter for secret operands; graph-node holds no private keys (signature recovery on public chain data only); the fix needs crypto-bigint 0.7, which alloy does not support yet" },
@@ -41,8 +32,6 @@ ignore = [
 ]
 
 [licenses]
-version = 2
-private = { ignore = true }
 allow = [
     "MIT",
     "Apache-2.0",
@@ -61,43 +50,10 @@ allow = [
     "Unlicense",
     "PostgreSQL",
 ]
-confidence-threshold = 0.8
-
-# The workspace crates do not inherit the workspace license (only graph_derive
-# sets `license.workspace`) and are not `publish = false`, so the private
-# exemption above does not reach them. They carry the workspace license.
-clarify = [
-    { crate = "gnd", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-chain-common", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-chain-ethereum", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-chain-near", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-core", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-graphql", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-node", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-runtime-derive", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-runtime-test", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-runtime-wasm", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-server-http", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-server-index-node", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-server-json-rpc", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-server-metrics", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-store-postgres", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graph-tests", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graphman", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graphman-server", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "graphman-store", expression = "MIT OR Apache-2.0", license-files = [] },
-    { crate = "test-store", expression = "MIT OR Apache-2.0", license-files = [] },
-]
-
-[bans]
-multiple-versions = "warn"
-highlight = "all"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/graphprotocol/pgtemp",
     "https://github.com/graphprotocol/stable-hash",
