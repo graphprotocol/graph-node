@@ -254,7 +254,7 @@ fn deployment_create(
     let mut yaml = serde_yaml::Mapping::new();
     yaml.insert("dataSources".into(), Vec::<serde_yaml::Value>::new().into());
     let yaml = serde_yaml::to_string(&yaml).unwrap();
-    let deployment = DeploymentCreate::new(yaml, manifest, None).graft(base);
+    let deployment = DeploymentCreate::new(yaml, manifest, None, BLOCK_NUMBER_MAX).graft(base);
     let name = SubgraphName::new_unchecked(subgraph_id.to_string());
     (name, deployment)
 }

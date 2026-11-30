@@ -125,6 +125,12 @@ The configuration for a chain `name` is specified in the section
   (alternatively `near`, `cosmos`,`arweave`,`starknet`)
 - `cache_size`: number of blocks from the chain head for which to keep
   block data cached. Defaults to the section-level `cache_size`.
+- `epoch_blocks`: number of blocks in one epoch on this chain. Overrides
+  the built-in value that sizes `prune: auto` (see
+  `GRAPH_MIN_HISTORY_BLOCKS` in
+  [environment-variables.md](environment-variables.md)). Use it for a
+  chain graph-node has no value for, or to correct one. Times 1.5, it must
+  be greater than the reorg threshold.
 - `provider`: a list of providers for that chain
 
 Additionally, Ethereum chains support per-chain RPC tuning settings. When

@@ -80,6 +80,52 @@ much was deleted or copied and how long that took. Pruning analyzes tables,
 if that seems necessary, because its estimates of how much of a table is
 likely not needed are based on Postgres statistics.
 
+### `prune: auto`
+
+A subgraph with `indexerHints.prune: auto` keeps 1.5 epochs of history for
+its chain, so the current epoch's start block, which allocation closes need
+a POI for, is not pruned. `GRAPH_MIN_HISTORY_BLOCKS` replaces that value on
+every chain (see [environment variables](../environment-variables.md)), and
+a chain's `epoch_blocks` setting overrides its epoch length (see
+[config](../config.md)).
+
+`auto` is resolved when a deployment is created and stored as its
+`history_blocks`. A deployment that resolved it to `2 *
+ETHEREUM_REORG_THRESHOLD` (500 blocks by default) keeps less than an epoch,
+and indexer-agent refuses to close its allocations normally (IE067). To list
+these deployments, run this query against every shard:
+
+```sql
+select 'sgd' || id
+  from subgraphs.subgraph_manifest
+ where raw_yaml ~ 'prune:\s*["'']?auto'
+   -- 2 * ETHEREUM_REORG_THRESHOLD, or GRAPH_MIN_HISTORY_BLOCKS if it was set
+   and history_blocks = 500;
+```
+
+The query also lists deployments set to exactly 500 with `graphman prune
+set`, so review the list. Then set each deployment to its chain's history:
+
+```sh
+graphman --config config.toml prune set sgdNNN
+```
+
+Without `--history`, `prune set` uses what `prune: auto` keeps on the
+deployment's chain. History that was already pruned does not come back, so
+allocation closes work again from the next epoch.
+
+To close allocations without a gap across the upgrade from a graph-node that
+resolved `auto` to 500 blocks, run `prune set` with that version at least
+one epoch before upgrading. Its `prune set` defaults to
+`GRAPH_MIN_HISTORY_BLOCKS`, so pass the history explicitly: at least 1.5
+times the blocks the chain produces in one epoch (about a day). A running
+graph-node picks up the new value within
+`GRAPH_QUERY_STATS_REFRESH_INTERVAL` (5 minutes by default).
+
+```sh
+graphman --config config.toml prune set sgdNNN --history <blocks>
+```
+
 ### Caveats
 
 Pruning is a user-visible operation and does affect some of the things that

@@ -290,8 +290,15 @@ those.
 - `GRAPH_STORE_WRITE_BATCH_SIZE`: how many changes to accumulate during
   syncing in kilobytes before a write has to happen. The default is 10_000
   which corresponds to 10MB. Setting this to 0 disables write batching.
-- `GRAPH_MIN_HISTORY_BLOCKS`: Specifies the minimum number of blocks to
-  retain for subgraphs with historyBlocks set to auto. The default value is 2 times the reorg threshold.
+- `GRAPH_MIN_HISTORY_BLOCKS`: Specifies the number of blocks to retain for
+  subgraphs with `indexerHints.prune: auto`, on every chain. When unset, a
+  deployment keeps 1.5 epochs of blocks for its chain, so the current
+  epoch's start block, which allocation closes need a POI for, is not
+  pruned. Epoch lengths come from a built-in table, which the chain's
+  `epoch_blocks` setting in the config file overrides; chains with no value
+  use the longest epoch in the table. The value is fixed when a deployment
+  is created; to change it for existing deployments, see
+  [pruning](implementation/pruning.md#prune-auto).
 - `GRAPH_ETHEREUM_BLOCK_RECEIPTS_CHECK_TIMEOUT`: Timeout for checking
   `eth_getBlockReceipts` support during chain startup, if this times out
   individual transaction receipts will be fetched instead. Defaults to 10s.

@@ -620,6 +620,7 @@ pub async fn setup_inner<C: Blockchain>(
         node_id.clone(),
         SubgraphVersionSwitchingMode::Instant,
         Arc::new(Settings::default()),
+        Arc::new(graph::data::subgraph::EpochBlocks::default()),
     ));
 
     SubgraphRegistrar::create_subgraph(

@@ -221,9 +221,9 @@ pub struct EnvVars {
     /// historyBlocks set in the manifest
     pub history_blocks_override: Option<BlockNumber>,
     /// Set by the env var `GRAPH_MIN_HISTORY_BLOCKS`
-    /// The amount of history to keep when using 'min' historyBlocks
-    /// in the manifest
-    pub min_history_blocks: BlockNumber,
+    /// The amount of history to keep for `prune: auto` on every chain;
+    /// unset means a per-chain value from `EpochBlocks`
+    pub min_history_blocks: Option<BlockNumber>,
     /// Set by the env var `dips_metrics_object_store_url`
     /// The name of the object store bucket to store DIPS metrics
     pub dips_metrics_object_store_url: Option<String>,
@@ -362,9 +362,7 @@ impl EnvVars {
             subgraph_settings: inner.subgraph_settings,
             enable_dips_metrics: inner.enable_dips_metrics.0,
             history_blocks_override: inner.history_blocks_override,
-            min_history_blocks: inner
-                .min_history_blocks
-                .unwrap_or(2 * inner.reorg_threshold),
+            min_history_blocks: inner.min_history_blocks,
             dips_metrics_object_store_url: inner.dips_metrics_object_store_url,
             section_map: inner.section_map,
             firehose_grpc_max_decode_size_mb: inner.firehose_grpc_max_decode_size_mb,

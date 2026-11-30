@@ -168,6 +168,7 @@ pub async fn run(
         node_id.clone(),
         SubgraphVersionSwitchingMode::Instant,
         Arc::new(Settings::default()),
+        Arc::new(config.epoch_blocks()),
     ));
 
     let (name, hash) = if subgraph.contains(':') {
