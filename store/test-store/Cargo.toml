@@ -2,6 +2,7 @@
 name = "test-store"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 authors = ["Leonardo Yvens <leoyvens@gmail.com>"]
 description = "Provides static store instance for tests."
 
