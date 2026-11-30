@@ -6,7 +6,6 @@ use graph::blockchain::BlockHash;
 use graph::cheap_clone::CheapClone;
 use graph::components::network_provider::ChainName;
 use graph::endpoint::EndpointMetrics;
-use graph::env::ENV_VARS;
 use graph::log::logger_with_levels;
 use graph::prelude::{BLOCK_NUMBER_MAX, BlockNumber, MetricsRegistry};
 use graph::{data::graphql::load_manager::LoadManager, prelude::chrono, prometheus::Registry};
@@ -719,8 +718,8 @@ pub enum PruneCommand {
         /// GRAPH_STORE_HISTORY_DELETE_THRESHOLD
         #[clap(long, short)]
         delete_threshold: Option<f64>,
-        /// How much history to keep in blocks. Defaults to
-        /// GRAPH_MIN_HISTORY_BLOCKS
+        /// How much history to keep in blocks. Defaults to what
+        /// `prune: auto` keeps on the deployment's chain
         #[clap(long, short = 'y')]
         history: Option<usize>,
         /// Prune only this once
@@ -746,8 +745,8 @@ pub enum PruneCommand {
         /// GRAPH_STORE_HISTORY_DELETE_THRESHOLD
         #[clap(long, short)]
         delete_threshold: Option<f64>,
-        /// How much history to keep in blocks. Defaults to
-        /// GRAPH_MIN_HISTORY_BLOCKS
+        /// How much history to keep in blocks. Defaults to what
+        /// `prune: auto` keeps on the deployment's chain
         #[clap(long, short = 'y')]
         history: Option<usize>,
     },
@@ -1728,13 +1727,14 @@ async fn main() -> anyhow::Result<()> {
                     delete_threshold,
                     once,
                 } => {
+                    let epoch_blocks = ctx.config.epoch_blocks();
                     let (store, primary_pool) = ctx.store_and_primary().await;
-                    let history = history.unwrap_or(ENV_VARS.min_history_blocks.try_into()?);
                     commands::prune::run(
                         store,
                         primary_pool,
                         deployment,
                         history,
+                        &epoch_blocks,
                         rebuild_threshold,
                         delete_threshold,
                         once,
@@ -1747,13 +1747,14 @@ async fn main() -> anyhow::Result<()> {
                     delete_threshold,
                     history,
                 } => {
+                    let epoch_blocks = ctx.config.epoch_blocks();
                     let (store, primary_pool) = ctx.store_and_primary().await;
-                    let history = history.unwrap_or(ENV_VARS.min_history_blocks.try_into()?);
                     commands::prune::set(
                         store,
                         primary_pool,
                         deployment,
                         history,
+                        &epoch_blocks,
                         rebuild_threshold,
                         delete_threshold,
                     )

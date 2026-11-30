@@ -11,9 +11,9 @@ use graph::{
         },
     },
     prelude::{
-        AssignmentChange, BlockPtr, CheapClone, DeploymentHash, NodeId, QueryStoreManager,
-        StoreError, StoreEvent, SubgraphManifest, SubgraphName, SubgraphStore as _,
-        SubgraphVersionSwitchingMode, UnfailOutcome,
+        AssignmentChange, BLOCK_NUMBER_MAX, BlockPtr, CheapClone, DeploymentHash, NodeId,
+        QueryStoreManager, StoreError, StoreEvent, SubgraphManifest, SubgraphName,
+        SubgraphStore as _, SubgraphVersionSwitchingMode, UnfailOutcome,
     },
     schema::InputSchema,
     semver::Version,
@@ -185,7 +185,7 @@ fn create_subgraph() {
             chain: PhantomData,
             indexer_hints: None,
         };
-        let deployment = DeploymentCreate::new(String::new(), &manifest, None);
+        let deployment = DeploymentCreate::new(String::new(), &manifest, None, BLOCK_NUMBER_MAX);
         let node_id = NodeId::new("left").unwrap();
 
         let (deployment, events) = tap_store_events(async || {

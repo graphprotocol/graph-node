@@ -110,13 +110,20 @@ pub struct DeploymentCreate {
 }
 
 impl DeploymentCreate {
+    /// `auto_history_blocks` is the history `prune: auto` resolves to
     pub fn new(
         raw_manifest: String,
         source_manifest: &SubgraphManifest<impl Blockchain>,
         start_block: Option<BlockPtr>,
+        auto_history_blocks: BlockNumber,
     ) -> Self {
         Self {
-            manifest: SubgraphManifestEntity::new(raw_manifest, source_manifest, Vec::new()),
+            manifest: SubgraphManifestEntity::new(
+                raw_manifest,
+                source_manifest,
+                Vec::new(),
+                auto_history_blocks,
+            ),
             start_block: start_block.cheap_clone(),
             graft_base: None,
             graft_block: None,
@@ -193,6 +200,7 @@ impl SubgraphManifestEntity {
         raw_yaml: String,
         manifest: &super::SubgraphManifest<impl Blockchain>,
         entities_with_causality_region: Vec<EntityType>,
+        auto_history_blocks: BlockNumber,
     ) -> Self {
         Self {
             spec_version: manifest.spec_version.to_string(),
@@ -202,7 +210,7 @@ impl SubgraphManifestEntity {
             schema: manifest.schema.document_string(),
             raw_yaml: Some(raw_yaml),
             entities_with_causality_region,
-            history_blocks: manifest.history_blocks(),
+            history_blocks: manifest.history_blocks(auto_history_blocks),
         }
     }
 

@@ -10,6 +10,7 @@ use graph::blockchain::{Blockchain, BlockchainKind, BlockchainMap};
 use graph::components::link_resolver::{ArweaveClient, FileSizeLimit};
 use graph::components::subgraph::Settings;
 use graph::data::graphql::load_manager::LoadManager;
+use graph::data::subgraph::EpochBlocks;
 use graph::endpoint::EndpointMetrics;
 use graph::env::EnvVars;
 use graph::futures03::future::TryFutureExt;
@@ -270,6 +271,7 @@ fn build_subgraph_registrar(
     subscription_manager: Arc<SubscriptionManager>,
     arweave_service: ArweaveService,
     ipfs_service: IpfsService,
+    epoch_blocks: Arc<EpochBlocks>,
 ) -> Arc<
     graph_core::subgraph::SubgraphRegistrar<
         graph_core::subgraph_provider::SubgraphProvider,
@@ -314,6 +316,7 @@ fn build_subgraph_registrar(
         node_id.clone(),
         version_switching_mode,
         Arc::new(subgraph_settings),
+        epoch_blocks,
     ))
 }
 
@@ -565,6 +568,7 @@ pub async fn run(
             subscription_manager,
             arweave_service,
             ipfs_service,
+            Arc::new(config.epoch_blocks()),
         );
 
         graph::spawn(

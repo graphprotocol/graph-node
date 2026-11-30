@@ -9,9 +9,11 @@ pub use api_version::*;
 /// Pure manifest validation functions for use by external tools.
 pub mod manifest_validation;
 
+mod epoch_blocks;
 pub mod features;
 pub mod status;
 
+pub use epoch_blocks::EpochBlocks;
 pub use features::{SubgraphFeature, SubgraphFeatureValidationError};
 
 use crate::{cheap_clone::CheapClone, components::store::BLOCK_NUMBER_MAX, object};
@@ -679,9 +681,10 @@ pub struct IndexerHints {
 }
 
 impl IndexerHints {
-    pub fn history_blocks(&self) -> BlockNumber {
+    /// `auto` is the history `prune: auto` resolves to
+    pub fn history_blocks(&self, auto: BlockNumber) -> BlockNumber {
         match self.prune {
-            Some(ref hb) => hb.history_blocks(),
+            Some(ref hb) => hb.history_blocks(auto),
             None => BLOCK_NUMBER_MAX,
         }
     }
@@ -695,10 +698,11 @@ pub enum Prune {
 }
 
 impl Prune {
-    pub fn history_blocks(&self) -> BlockNumber {
+    /// `auto` is the history `prune: auto` resolves to
+    pub fn history_blocks(&self, auto: BlockNumber) -> BlockNumber {
         match self {
             Prune::Never => BLOCK_NUMBER_MAX,
-            Prune::Auto => ENV_VARS.min_history_blocks,
+            Prune::Auto => auto,
             Prune::Blocks(x) => *x,
         }
     }
@@ -947,9 +951,10 @@ impl<C: Blockchain> SubgraphManifest<C> {
             .collect()
     }
 
-    pub fn history_blocks(&self) -> BlockNumber {
+    /// `auto` is the history `prune: auto` resolves to
+    pub fn history_blocks(&self, auto: BlockNumber) -> BlockNumber {
         match self.indexer_hints {
-            Some(ref hints) => hints.history_blocks(),
+            Some(ref hints) => hints.history_blocks(auto),
             None => BLOCK_NUMBER_MAX,
         }
     }

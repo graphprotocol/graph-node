@@ -11,7 +11,7 @@ use graph::{
 };
 use graph::{
     components::store::{PruneReporter, StatusStore},
-    data::subgraph::status,
+    data::subgraph::{EpochBlocks, status},
     prelude::{BlockNumber, anyhow},
 };
 use graph_store_postgres::{
@@ -173,9 +173,9 @@ async fn check_args(
     store: &Arc<Store>,
     primary_pool: ConnectionPool,
     search: DeploymentSearch,
-    history: usize,
+    history: Option<usize>,
+    epoch_blocks: &EpochBlocks,
 ) -> Result<Args, anyhow::Error> {
-    let history = history as BlockNumber;
     let deployment = search.locate_unique(&primary_pool).await?;
     let mut info = store
         .status(status::Filter::DeploymentIds(vec![deployment.id]))
@@ -192,6 +192,18 @@ async fn check_args(
         .chains
         .pop()
         .ok_or_else(|| anyhow!("deployment {} does not index any chain", deployment))?;
+    let history = match history {
+        Some(history) => history as BlockNumber,
+        None => epoch_blocks.auto_history_blocks(&status.network),
+    };
+    let epoch_history = epoch_blocks.history_blocks(&status.network);
+    if history < epoch_history {
+        println!(
+            "warning: {history} blocks of history is less than one epoch ({epoch_history} blocks) \
+             on {}; allocation closes will fail with IE067",
+            status.network
+        );
+    }
     let latest_block = status.latest_block.map(|ptr| ptr.number()).unwrap_or(0);
     if latest_block <= history {
         return Err(anyhow!(
@@ -247,13 +259,14 @@ async fn run_inner(
     store: Arc<Store>,
     primary_pool: ConnectionPool,
     search: DeploymentSearch,
-    history: usize,
+    history: Option<usize>,
+    epoch_blocks: &EpochBlocks,
     rebuild_threshold: Option<f64>,
     delete_threshold: Option<f64>,
     once: bool,
     do_first_prune: bool,
 ) -> Result<(), anyhow::Error> {
-    let args = check_args(&store, primary_pool, search, history).await?;
+    let args = check_args(&store, primary_pool, search, history, epoch_blocks).await?;
 
     if do_first_prune {
         first_prune(&store, &args, rebuild_threshold, delete_threshold).await?;
@@ -274,7 +287,8 @@ pub async fn run(
     store: Arc<Store>,
     primary_pool: ConnectionPool,
     search: DeploymentSearch,
-    history: usize,
+    history: Option<usize>,
+    epoch_blocks: &EpochBlocks,
     rebuild_threshold: Option<f64>,
     delete_threshold: Option<f64>,
     once: bool,
@@ -284,6 +298,7 @@ pub async fn run(
         primary_pool,
         search,
         history,
+        epoch_blocks,
         rebuild_threshold,
         delete_threshold,
         once,
@@ -296,7 +311,8 @@ pub async fn set(
     store: Arc<Store>,
     primary_pool: ConnectionPool,
     search: DeploymentSearch,
-    history: usize,
+    history: Option<usize>,
+    epoch_blocks: &EpochBlocks,
     rebuild_threshold: Option<f64>,
     delete_threshold: Option<f64>,
 ) -> Result<(), anyhow::Error> {
@@ -305,6 +321,7 @@ pub async fn set(
         primary_pool,
         search,
         history,
+        epoch_blocks,
         rebuild_threshold,
         delete_threshold,
         false,

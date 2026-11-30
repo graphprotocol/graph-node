@@ -2,11 +2,12 @@ use graph::{
     anyhow::Error,
     blockchain::BlockchainKind,
     components::{network_provider::ChainName, store::BLOCK_CACHE_SIZE},
+    data::subgraph::EpochBlocks,
     env::ENV_VARS,
     firehose::{SUBGRAPHS_PER_CONN, SubgraphLimit},
     itertools::Itertools,
     prelude::{
-        BLOCK_NUMBER_MAX, Logger, NodeId, StoreError,
+        BLOCK_NUMBER_MAX, BlockNumber, Logger, NodeId, StoreError,
         anyhow::{Context, Result, anyhow, bail},
         info,
         regex::Regex,
@@ -123,6 +124,18 @@ impl Config {
             .keys()
             .map(|k| k.as_str().into())
             .collect()
+    }
+
+    /// Build the per-chain epoch lengths, with each chain's `epoch_blocks`
+    /// as an override
+    pub fn epoch_blocks(&self) -> EpochBlocks {
+        let overrides = self
+            .chains
+            .chains
+            .iter()
+            .filter_map(|(name, chain)| Some((name.clone(), chain.epoch_blocks?)))
+            .collect();
+        EpochBlocks::new(overrides)
     }
 
     /// Check that the config is valid.
@@ -649,6 +662,7 @@ impl ChainSection {
                     protocol: BlockchainKind::Ethereum,
                     providers: vec![],
                     cache_size: 0,
+                    epoch_blocks: None,
                     settings: ChainSettings::default(),
                 });
                 entry.providers.push(provider);
@@ -776,6 +790,10 @@ pub struct Chain {
     /// older than this are treated as if they have no data.
     #[serde(default)]
     pub cache_size: i32,
+    /// Blocks per epoch on this chain. Overrides the built-in value that
+    /// sizes `prune: auto`.
+    #[serde(default)]
+    pub epoch_blocks: Option<BlockNumber>,
     /// Per-chain settings (flat fields). Absent fields fall back to ENV_VAR defaults.
     #[serde(flatten)]
     pub settings: ChainSettings,
@@ -805,6 +823,18 @@ impl Chain {
 
         if self.protocol == BlockchainKind::Ethereum {
             self.settings.validate()?;
+        }
+
+        if let Some(epoch_blocks) = self.epoch_blocks {
+            // Pruning refuses to keep this little history
+            let history = EpochBlocks::pad(epoch_blocks);
+            let reorg_threshold = ENV_VARS.reorg_threshold();
+            if history <= reorg_threshold {
+                return Err(anyhow!(
+                    "epoch_blocks ({epoch_blocks}) gives {history} blocks of history, \
+                     which must be greater than reorg_threshold ({reorg_threshold})"
+                ));
+            }
         }
 
         Ok(())
@@ -1579,6 +1609,7 @@ mod tests {
                 protocol: BlockchainKind::Ethereum,
                 providers: vec![],
                 cache_size: 0,
+                epoch_blocks: None,
                 settings: ChainSettings::default(),
             },
             actual
@@ -1602,6 +1633,7 @@ mod tests {
                 protocol: BlockchainKind::Near,
                 providers: vec![],
                 cache_size: 0,
+                epoch_blocks: None,
                 settings: ChainSettings::default(),
             },
             actual
@@ -2245,6 +2277,29 @@ fdw_pool_size = [
         assert_eq!(shard.fdw_pool_size.size_for(&index, "ashard").unwrap(), 10);
         assert_eq!(shard.fdw_pool_size.size_for(&query, "ashard").unwrap(), 5);
         assert_eq!(shard.fdw_pool_size.size_for(&other, "ashard").unwrap(), 5);
+    }
+
+    #[test]
+    fn epoch_blocks_must_exceed_reorg_threshold() {
+        let section = |epoch_blocks: i32| {
+            toml::from_str::<ChainSection>(&format!(
+                r#"
+                ingestor = "block_ingestor_node"
+                [mainnet]
+                shard = "primary"
+                provider = []
+                epoch_blocks = {epoch_blocks}
+                "#
+            ))
+            .unwrap()
+        };
+
+        let err = section(0).validate().unwrap_err().to_string();
+        assert!(err.contains("epoch_blocks"), "unexpected error: {err}");
+
+        let mut valid = section(1_000_000);
+        valid.validate().unwrap();
+        assert_eq!(valid.chains["mainnet"].epoch_blocks, Some(1_000_000));
     }
 
     #[test]

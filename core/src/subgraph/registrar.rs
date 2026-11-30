@@ -8,7 +8,7 @@ use graph::components::{
     subgraph::Settings,
 };
 use graph::data::{
-    subgraph::{Graft, schema::DeploymentCreate},
+    subgraph::{EpochBlocks, Graft, schema::DeploymentCreate},
     value::Word,
 };
 use graph::futures03::{self, Stream, StreamExt, future::TryFutureExt};
@@ -28,6 +28,7 @@ pub struct SubgraphRegistrar<P, S, SM> {
     version_switching_mode: SubgraphVersionSwitchingMode,
     assignment_event_stream_cancel_guard: CancelGuard, // cancels on drop
     settings: Arc<Settings>,
+    epoch_blocks: Arc<EpochBlocks>,
 }
 
 impl<P, S, SM> SubgraphRegistrar<P, S, SM>
@@ -46,6 +47,7 @@ where
         node_id: NodeId,
         version_switching_mode: SubgraphVersionSwitchingMode,
         settings: Arc<Settings>,
+        epoch_blocks: Arc<EpochBlocks>,
     ) -> Self {
         let logger = logger_factory.component_logger("SubgraphRegistrar", None);
         let logger_factory = logger_factory.with_parent(logger.clone());
@@ -64,6 +66,7 @@ where
             version_switching_mode,
             assignment_event_stream_cancel_guard: CancelGuard::new(),
             settings,
+            epoch_blocks,
         }
     }
 
@@ -307,6 +310,7 @@ where
                     self.version_switching_mode,
                     &resolver,
                     history_blocks,
+                    &self.epoch_blocks,
                 )
                 .await?
             }
@@ -325,6 +329,7 @@ where
                     self.version_switching_mode,
                     &resolver,
                     history_blocks,
+                    &self.epoch_blocks,
                 )
                 .await?
             }
@@ -454,6 +459,7 @@ async fn create_subgraph_version<C: Blockchain, S: SubgraphStore>(
     version_switching_mode: SubgraphVersionSwitchingMode,
     resolver: &Arc<dyn LinkResolver>,
     history_blocks_override: Option<i32>,
+    epoch_blocks: &EpochBlocks,
 ) -> Result<DeploymentLocator, SubgraphRegistrarError> {
     let raw_string = serde_yaml::to_string(&raw).unwrap();
 
@@ -548,13 +554,34 @@ async fn create_subgraph_version<C: Blockchain, S: SubgraphStore>(
 
     // Apply the subgraph versioning and deployment operations,
     // creating a new subgraph deployment if one doesn't exist.
-    let mut deployment = DeploymentCreate::new(raw_string, &manifest, start_block)
-        .graft(base_block)
-        .debug(debug_fork)
-        .entities_with_causality_region(needs_causality_region);
+    let mut deployment = DeploymentCreate::new(
+        raw_string,
+        &manifest,
+        start_block,
+        epoch_blocks.auto_history_blocks(&network_name),
+    )
+    .graft(base_block)
+    .debug(debug_fork)
+    .entities_with_causality_region(needs_causality_region);
 
     if let Some(history_blocks) = history_blocks_override {
         deployment = deployment.with_history_blocks_override(history_blocks);
+    }
+
+    // Same precedence as the store uses when it creates the deployment
+    let history_blocks = ENV_VARS
+        .history_blocks_override
+        .or(deployment.history_blocks_override)
+        .unwrap_or(deployment.manifest.history_blocks);
+    let epoch_history_blocks = epoch_blocks.history_blocks(&network_name);
+    if history_blocks < epoch_history_blocks {
+        warn!(
+            logger,
+            "Deployment keeps less history than one epoch; allocation closes will fail with IE067";
+            "history_blocks" => history_blocks,
+            "epoch_history_blocks" => epoch_history_blocks,
+            "chain" => network_name.to_string(),
+        );
     }
 
     deployment_store

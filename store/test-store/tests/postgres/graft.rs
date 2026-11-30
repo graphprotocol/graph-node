@@ -171,7 +171,7 @@ async fn insert_test_data(store: Arc<DieselSubgraphStore>) -> DeploymentLocator 
     let mut yaml = serde_yaml::Mapping::new();
     yaml.insert("dataSources".into(), Vec::<serde_yaml::Value>::new().into());
     let yaml = serde_yaml::to_string(&yaml).unwrap();
-    let deployment = DeploymentCreate::new(yaml, &manifest, None);
+    let deployment = DeploymentCreate::new(yaml, &manifest, None, BLOCK_NUMBER_MAX);
     let name = SubgraphName::new("test/graft").unwrap();
     let node_id = NodeId::new("test").unwrap();
     let deployment = store
@@ -1090,7 +1090,8 @@ fn poi_below_start_block() {
         let yaml = serde_yaml::to_string(&yaml).unwrap();
         // The registrar passes the block before the manifest's startBlock
         let start = BLOCKS[4].clone();
-        let deployment = DeploymentCreate::new(yaml, &manifest, Some(start.clone()));
+        let deployment =
+            DeploymentCreate::new(yaml, &manifest, Some(start.clone()), BLOCK_NUMBER_MAX);
         let loc = store
             .create_subgraph_deployment(
                 SubgraphName::new("test/startblock").unwrap(),

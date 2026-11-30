@@ -11,13 +11,12 @@ use graph::data::store::Value;
 use graph::data::store::scalar::Bytes;
 use graph::data::subgraph::schema::SubgraphError;
 use graph::data::subgraph::{
-    LATEST_VERSION, Prune, SPEC_VERSION_0_0_4, SPEC_VERSION_0_0_7, SPEC_VERSION_0_0_8,
-    SPEC_VERSION_0_0_9, SPEC_VERSION_1_0_0, SPEC_VERSION_1_2_0, SPEC_VERSION_1_3_0,
+    LATEST_VERSION, SPEC_VERSION_0_0_4, SPEC_VERSION_0_0_7, SPEC_VERSION_0_0_8, SPEC_VERSION_0_0_9,
+    SPEC_VERSION_1_0_0, SPEC_VERSION_1_2_0, SPEC_VERSION_1_3_0,
 };
 use graph::data_source::offchain::OffchainDataSourceKind;
 use graph::data_source::{DataSourceEnum, DataSourceTemplate};
 use graph::entity;
-use graph::env::ENV_VARS;
 use graph::prelude::alloy::primitives::B256;
 use graph::prelude::{
     BigDecimal, BigInt, DeploymentHash, Link, SubgraphManifest, SubgraphManifestResolveError,
@@ -393,6 +392,7 @@ specVersion: 0.0.2
 
 #[graph::test]
 async fn parse_indexer_hints() {
+    const AUTO: i32 = 1_234;
     const YAML: &str = "
 dataSources: []
 schema:
@@ -408,7 +408,7 @@ indexerHints:
 
     let manifest = resolve_manifest(YAML, SPEC_VERSION_1_0_0).await;
 
-    assert_eq!(manifest.history_blocks(), 100);
+    assert_eq!(manifest.history_blocks(AUTO), 100);
 
     let yaml: &str = "
     dataSources: []
@@ -424,8 +424,7 @@ indexerHints:
     ";
 
     let manifest = resolve_manifest(yaml, SPEC_VERSION_1_0_0).await;
-    Prune::Auto.history_blocks();
-    assert_eq!(manifest.history_blocks(), ENV_VARS.min_history_blocks);
+    assert_eq!(manifest.history_blocks(AUTO), AUTO);
 
     let yaml: &str = "
     dataSources: []
@@ -442,7 +441,7 @@ indexerHints:
 
     let manifest = resolve_manifest(yaml, SPEC_VERSION_1_0_0).await;
 
-    assert_eq!(manifest.history_blocks(), BLOCK_NUMBER_MAX);
+    assert_eq!(manifest.history_blocks(AUTO), BLOCK_NUMBER_MAX);
 }
 
 #[test]

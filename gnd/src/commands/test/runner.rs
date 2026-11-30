@@ -32,6 +32,7 @@ use graph::components::network_provider::{ChainName, ProviderCheckStrategy, Prov
 use graph::components::store::DeploymentLocator;
 use graph::components::subgraph::{Settings, SubgraphInstanceManager as _};
 use graph::data::graphql::load_manager::LoadManager;
+use graph::data::subgraph::EpochBlocks;
 use graph::data::subgraph::schema::SubgraphError;
 use graph::endpoint::EndpointMetrics;
 use graph::env::EnvVars;
@@ -771,6 +772,7 @@ async fn setup_context(
         node_id.clone(),
         SubgraphVersionSwitchingMode::Instant,
         Arc::new(Settings::default()),
+        Arc::new(EpochBlocks::default()),
     ));
 
     SubgraphRegistrar::create_subgraph(subgraph_registrar.as_ref(), subgraph_name.clone()).await?;

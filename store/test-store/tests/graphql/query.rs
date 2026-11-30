@@ -4,7 +4,7 @@ use graph::data::store::scalar::Timestamp;
 use graph::data::subgraph::LATEST_VERSION;
 use graph::data::subgraph::schema::DeploymentCreate;
 use graph::entity;
-use graph::prelude::Value;
+use graph::prelude::{BLOCK_NUMBER_MAX, Value};
 use graph::schema::InputSchema;
 use std::iter::FromIterator;
 use std::sync::Arc;
@@ -442,7 +442,7 @@ async fn insert_test_entities(
             .unwrap();
     }
 
-    let deployment = DeploymentCreate::new(String::new(), &manifest, None);
+    let deployment = DeploymentCreate::new(String::new(), &manifest, None, BLOCK_NUMBER_MAX);
     let name = SubgraphName::new(manifest.id.as_str()).unwrap();
     let node_id = NodeId::new("test").unwrap();
     let deployment = store
