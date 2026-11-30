@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 alloy = { workspace = true }
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 anyhow = "1.0"
 async-trait = { workspace = true }
 async-stream = "0.3"
@@ -27,7 +27,7 @@ diesel_derives = { workspace = true }
 chrono = "0.4.44"
 envconfig = { workspace = true }
 Inflector = "0.11.3"
-reqwest = { version = "0.12.23", features = ["json", "stream", "multipart", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.13.2", features = ["json", "stream", "multipart", "gzip", "brotli", "deflate"] }
 rustls = { workspace = true }
 hex = "0.4.3"
 http0 = { version = "0", package = "http" }
@@ -79,7 +79,7 @@ prost-types = { workspace = true }
 futures03 = { version = "0.3.31", package = "futures", features = ["compat"] }
 wasmparser = "0.118.1"
 thiserror = { workspace = true }
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 portable-atomic = { version = "1.13", features = ["fallback"] }
 itertools = "0.15.0"
 defer = "0.2"
