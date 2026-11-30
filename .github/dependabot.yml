@@ -22,8 +22,36 @@ updates:
   directory: "/"
   schedule:
     interval: weekly
+  commit-message:
+    prefix: build
+    include: scope
   open-pull-requests-limit: 10
+  # Wait a week after a release before proposing it: most malicious or broken
+  # releases are yanked within days.
+  cooldown:
+    default-days: 7
+  # Two PRs: one for crates that can change determinism or the Proof of
+  # Indexing, which needs a POI check before merging, and one for the rest.
+  # A crate joins the first group whose patterns match.
+  groups:
+    poi-sensitive:
+      patterns:
+        - "alloy*"
+        - "wasmtime*"
+        - "wasm-instrument"
+        - "parity-wasm"
+        - "num-*"
+        - "bigdecimal"
+        - "sha2"
+    dependencies:
+      patterns:
+        - "*"
   ignore:
+  # Pinned on purpose (graph/Cargo.toml): later versions change the POI.
+  - dependency-name: bigdecimal
+  - dependency-name: num-bigint
+  - dependency-name: num-integer
+  - dependency-name: num-traits
   - dependency-name: hyper
     versions:
     - ">= 0.14.a, < 0.15"
@@ -65,9 +93,6 @@ updates:
     versions:
     - 1.0.48
     - 1.0.62
-  - dependency-name: num-bigint
-    versions:
-    - 0.4.0
   - dependency-name: postgres
     versions:
     - 0.19.0
@@ -130,3 +155,22 @@ updates:
   - dependency-name: jsonrpc-core
     versions:
     - 17.0.0
+
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: weekly
+  commit-message:
+    prefix: build
+    include: scope
+  cooldown:
+    default-days: 7
+  # Majors get their own PR: gnd-binary-build.yml runs only on release, so
+  # PR CI never exercises its actions.
+  groups:
+    actions:
+      patterns:
+        - "*"
+      update-types:
+        - minor
+        - patch
