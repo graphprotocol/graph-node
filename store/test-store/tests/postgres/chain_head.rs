@@ -803,6 +803,12 @@ fn read_compressed_block() {
         assert_eq!(Some(1657712166), ancestor.timestamp());
         assert!(ancestor.into_full_block().is_some());
 
+        let receipts = store
+            .transaction_receipts_in_block(&block.block_hash().as_b256())
+            .await
+            .unwrap();
+        assert!(receipts.is_empty());
+
         // `ancestor_block` puts blocks into the recent blocks cache; use a
         // block that can only come from the database
         insert_compressed_block(&store, &nsp, &BLOCK_FOUR, zstd(&BLOCK_FOUR)).await;
@@ -926,12 +932,123 @@ fn read_compressed_block_from_new_column() {
             .cheap_clone()
             .blocks(vec![BLOCK_TWO.block_hash()])
             .await;
+        let receipts = store
+            .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
+            .await;
         restore_column(&store, &nsp).await;
         assert_eq!(1, blocks.unwrap().len());
+        assert!(receipts.unwrap().is_empty());
 
         let block = &*BLOCK_THREE_TIMESTAMP;
         insert_compressed_block(&store, &nsp, block, zstd(block)).await;
         assert_eq!(Some(block.hash.clone()), read_block(&store, block).await);
+    })
+}
+
+#[test]
+fn receipts_of_compressed_block() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_with_column(&store, &diesel_store, &nsp).await;
+        let block = &*BLOCK_THREE_TIMESTAMP;
+        let receipt = |index: &str, status: serde_json::Value| {
+            serde_json::json!({
+                "transactionHash": format!("0x{}", index.repeat(64)),
+                "transactionIndex": format!("0x{index}"),
+                "blockHash": format!("0x{}", block.hash),
+                "blockNumber": "0x3",
+                "gasUsed": "0x5208",
+                "logs": [{ "data": "0x01", "logIndex": "0x0" }],
+                "status": status,
+            })
+        };
+        let mut data = block.data().unwrap();
+        data["transaction_receipts"] = serde_json::json!([
+            receipt("1", serde_json::json!("0x1")),
+            receipt("2", serde_json::json!("0x0")),
+            receipt("3", serde_json::Value::Null),
+            serde_json::json!({
+                "transactionHash": format!("0x{}", "Ab".repeat(32)),
+                "transactionIndex": "0x10",
+            }),
+        ]);
+        let read_receipts = async || {
+            store
+                .transaction_receipts_in_block(&block.block_hash().as_b256())
+                .await
+                .unwrap()
+        };
+
+        // Leave outdated compressed data behind that must be ignored
+        insert_compressed_block(&store, &nsp, block, b"outdated".to_vec()).await;
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data = '{data}' where number = 3"),
+        )
+        .await;
+        let uncompressed = read_receipts().await;
+        let status: Vec<_> = uncompressed.iter().map(|receipt| receipt.status).collect();
+        assert_eq!(vec![true, false, true, true], status);
+
+        execute(&store, format!("delete from {nsp}.blocks where number = 3")).await;
+        let zstd = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        insert_compressed_block(&store, &nsp, block, zstd).await;
+        assert_eq!(uncompressed, read_receipts().await);
+
+        // Receipts that can't be read are the same as no receipts
+        data["transaction_receipts"] = serde_json::json!([{ "transactionIndex": "0x1" }]);
+        let without_hash = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        for bytes in [without_hash, b"damaged".to_vec()] {
+            let hex = graph::prelude::hex::encode(bytes);
+            execute(
+                &store,
+                format!("update {nsp}.blocks set data_zstd = '\\x{hex}' where number = 3"),
+            )
+            .await;
+            assert!(read_receipts().await.is_empty());
+        }
+    })
+}
+
+#[test]
+fn receipts_of_compressed_block_from_new_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+        // This makes the chain store remember that there is no such column
+        let receipts = store
+            .transaction_receipts_in_block(&BLOCK_TWO.block_hash().as_b256())
+            .await;
+        restore_column(&store, &nsp).await;
+        assert!(receipts.unwrap().is_empty());
+
+        let block = &*BLOCK_THREE_TIMESTAMP;
+        let mut data = block.data().unwrap();
+        data["transaction_receipts"] = serde_json::json!([{
+            "transactionHash": format!("0x{}", "1".repeat(64)),
+            "transactionIndex": "0x1",
+        }]);
+        let bytes = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
+        insert_compressed_block(&store, &nsp, block, bytes).await;
+        insert_compressed_block(&store, &nsp, &BLOCK_FOUR, zstd(&BLOCK_FOUR)).await;
+        let receipts = async || {
+            store
+                .transaction_receipts_in_block(&block.block_hash().as_b256())
+                .await
+                .unwrap()
+        };
+        assert!(receipts().await.is_empty());
+
+        // Reading any compressed block makes the chain store notice the column
+        let hash = BLOCK_FOUR.hash.clone();
+        assert_eq!(Some(hash), read_block(&store, &BLOCK_FOUR).await);
+        assert_eq!(1, receipts().await.len());
     })
 }
 

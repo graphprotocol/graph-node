@@ -167,7 +167,7 @@ mod data {
 
     use std::time::Instant;
 
-    use crate::transaction_receipt::RawTransactionReceipt;
+    use crate::transaction_receipt::{BlockReceipts, RawTransactionReceipt};
 
     use super::JsonBlock;
 
@@ -2213,9 +2213,23 @@ mod data {
         /// Queries the database for all the transaction receipts in a given block.
         pub(crate) async fn find_transaction_receipts_in_block(
             &self,
+            logger: &Logger,
             conn: &mut AsyncPgConnection,
             block_hash: B256,
         ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
+            if let Storage::Private(Schema { blocks, .. }) = self
+                && let Some((number, (_, data_zstd))) =
+                    blocks.compressed_block(conn, &block_hash).await?
+                && let Some(BlockReceipts {
+                    transaction_receipts,
+                }) = uncompress(logger, number, block_hash.as_slice(), data_zstd)
+            {
+                return transaction_receipts
+                    .into_iter()
+                    .map(LightTransactionReceipt::try_from)
+                    .collect();
+            }
+
             let query = sql_query(format!(
                 "
 select
@@ -3582,7 +3596,7 @@ impl ChainStoreTrait for ChainStore {
     ) -> Result<Vec<LightTransactionReceipt>, StoreError> {
         let mut conn = self.pool.get_permitted().await?;
         self.storage
-            .find_transaction_receipts_in_block(&mut conn, *block_hash)
+            .find_transaction_receipts_in_block(&self.logger, &mut conn, *block_hash)
             .await
             .map_err(StoreError::from)
     }
