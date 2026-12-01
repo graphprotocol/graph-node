@@ -125,9 +125,11 @@ pub use data::Storage;
 
 /// Encapuslate access to the blocks table for a chain.
 mod data {
+    use crate::block_compression as zstd;
     use crate::diesel::dsl::IntervalDsl;
     use crate::{AsyncPgConnection, catalog};
     use diesel::dsl::sql;
+    use diesel::expression::SqlLiteral;
     use diesel::insert_into;
     use diesel::sql_types::{Array, Binary, Bool, Nullable, Text};
     use diesel::{
@@ -147,18 +149,21 @@ mod data {
     use graph::blockchain::{Block, BlockHash};
     use graph::data::store::scalar::Bytes;
     use graph::internal_error;
+    use graph::parking_lot::RwLock;
     use graph::prelude::alloy::primitives::{Address, B256};
     use graph::prelude::transaction_receipt::LightTransactionReceipt;
     use graph::prelude::{
-        BlockNumber, BlockPtr, CachedEthereumCall, Error, Logger, StoreError, info,
+        BlockNumber, BlockPtr, CachedEthereumCall, Error, Logger, StoreError, error, info,
         serde_json as json,
     };
+    use serde::de::DeserializeOwned;
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::convert::TryFrom;
     use std::fmt;
     use std::iter::FromIterator;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use std::time::Instant;
 
@@ -239,14 +244,55 @@ mod data {
     type DynTable = diesel_dynamic_schema::Table<String>;
     type DynColumn<ST> = diesel_dynamic_schema::Column<DynTable, &'static str, ST>;
 
+    /// The `data` and `data_zstd` columns for a block
+    type BlockData = (json::Value, Option<Vec<u8>>);
+
+    /// Whether a blocks table has a `data_zstd` column. Only tables that hold
+    /// compressed blocks need it
+    #[derive(Clone, Debug, Default)]
+    struct ZstdColumn {
+        exists: Arc<RwLock<Option<bool>>>,
+    }
+
+    impl ZstdColumn {
+        const NAME: &'static str = "data_zstd";
+
+        async fn exists(
+            &self,
+            conn: &mut AsyncPgConnection,
+            namespace: &str,
+        ) -> Result<bool, StoreError> {
+            let exists = *self.exists.read();
+            match exists {
+                Some(exists) => Ok(exists),
+                None => self.check(conn, namespace).await,
+            }
+        }
+
+        /// Ask the database even if we already know an answer
+        async fn check(
+            &self,
+            conn: &mut AsyncPgConnection,
+            namespace: &str,
+        ) -> Result<bool, StoreError> {
+            let exists =
+                catalog::table_has_column(conn, namespace, BlocksTable::TABLE_NAME, Self::NAME)
+                    .await?;
+            *self.exists.write() = Some(exists);
+            Ok(exists)
+        }
+    }
+
     /// The table that holds blocks when we store a chain in its own
     /// dedicated database schema
     #[derive(Clone, Debug)]
     struct BlocksTable {
+        namespace: String,
         /// The fully qualified name of the blocks table, including the
         /// schema
         qname: String,
         table: DynTable,
+        zstd_column: ZstdColumn,
     }
 
     impl BlocksTable {
@@ -254,9 +300,11 @@ mod data {
 
         fn new(namespace: &str) -> Self {
             BlocksTable {
+                namespace: namespace.to_string(),
                 qname: format!("{}.{}", namespace, Self::TABLE_NAME),
                 table: diesel_dynamic_schema::schema(namespace.to_string())
                     .table(Self::TABLE_NAME.to_string()),
+                zstd_column: ZstdColumn::default(),
             }
         }
 
@@ -279,6 +327,94 @@ mod data {
         fn data(&self) -> DynColumn<Jsonb> {
             self.table.column::<Jsonb, _>("data")
         }
+
+        /// Select `data_zstd`, but only if the table has it
+        fn data_zstd(&self, has_zstd: bool) -> SqlLiteral<Nullable<Bytea>> {
+            sql::<Nullable<Bytea>>(if has_zstd {
+                ZstdColumn::NAME
+            } else {
+                "null::bytea"
+            })
+        }
+
+        async fn has_zstd(&self, conn: &mut AsyncPgConnection) -> Result<bool, StoreError> {
+            self.zstd_column.exists(conn, &self.namespace).await
+        }
+
+        /// Whether a query with `data_zstd(has_zstd)` missed compressed
+        /// blocks because the table only got that column after we checked
+        async fn missed_zstd<'a>(
+            &self,
+            conn: &mut AsyncPgConnection,
+            has_zstd: bool,
+            mut data: impl Iterator<Item = &'a json::Value>,
+        ) -> Result<bool, StoreError> {
+            Ok(!has_zstd
+                && data.any(zstd::is_placeholder)
+                && self.zstd_column.check(conn, &self.namespace).await?)
+        }
+    }
+
+    /// Return the JSON for a block, uncompressing it if necessary. Log if that
+    /// is not possible and return `None` to treat the block as not cached
+    fn block_data(
+        logger: &Logger,
+        number: i64,
+        hash: &[u8],
+        (data, data_zstd): BlockData,
+    ) -> Option<json::Value> {
+        if !zstd::is_placeholder(&data) {
+            return Some(data);
+        }
+        uncompress(logger, number, hash, data_zstd)
+    }
+
+    fn uncompress<T: DeserializeOwned>(
+        logger: &Logger,
+        number: i64,
+        hash: &[u8],
+        data_zstd: Option<Vec<u8>>,
+    ) -> Option<T> {
+        let data = match data_zstd {
+            Some(bytes) => zstd::decompress(&bytes),
+            None => Err(Error::msg("there is no compressed data")),
+        };
+        data.map_err(|e| {
+            error!(logger, "Failed to read compressed block; treating it as not cached";
+                   "block_number" => number,
+                   "block_hash" => graph::prelude::hex::encode(hash),
+                   "error" => e.to_string());
+        })
+        .ok()
+    }
+
+    /// Return what is in the 'block' field of `data` if that field exists,
+    /// otherwise return `data`
+    fn without_receipts(data: json::Value) -> json::Value {
+        match data {
+            json::Value::Object(mut map) => match map.remove("block") {
+                Some(block) => block,
+                None => json::Value::Object(map),
+            },
+            data => data,
+        }
+    }
+
+    /// Make a `JsonBlock` from a row where `data` does not have receipts
+    fn json_block(
+        logger: &Logger,
+        (hash, number, parent_hash, (data, data_zstd)): (BlockHash, i64, BlockHash, BlockData),
+    ) -> Option<JsonBlock> {
+        let data = if zstd::is_placeholder(&data) {
+            without_receipts(uncompress(logger, number, hash.as_slice(), data_zstd)?)
+        } else {
+            data
+        };
+        Some(JsonBlock::new(
+            BlockPtr::new(hash, number as i32),
+            parent_hash,
+            Some(data),
+        ))
     }
 
     #[derive(Clone, Debug)]
@@ -649,10 +785,12 @@ mod data {
 
         pub(super) async fn block_ptrs_by_numbers(
             &self,
+            logger: &Logger,
             conn: &mut AsyncPgConnection,
             chain: &str,
             numbers: &[BlockNumber],
         ) -> Result<Vec<JsonBlock>, StoreError> {
+            let numbers = Vec::from_iter(numbers.iter().map(|&n| n as i64));
             let x = match self {
                 Storage::Shared => {
                     use public::ethereum_blocks as b;
@@ -662,41 +800,59 @@ mod data {
                             b::hash,
                             b::number,
                             b::parent_hash,
-                            sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                            (
+                                sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                                sql::<Nullable<Bytea>>("null::bytea"),
+                            ),
                         ))
                         .filter(b::network_name.eq(chain))
-                        .filter(b::number.eq_any(Vec::from_iter(numbers.iter().map(|&n| n as i64))))
-                        .load::<(BlockHash, i64, BlockHash, json::Value)>(conn)
-                        .await
+                        .filter(b::number.eq_any(&numbers))
+                        .load::<(BlockHash, i64, BlockHash, BlockData)>(conn)
+                        .await?
                 }
-                Storage::Private(Schema { blocks, .. }) => {
-                    blocks
+                Storage::Private(Schema { blocks, .. }) => loop {
+                    let has_zstd = blocks.has_zstd(conn).await?;
+                    let rows = blocks
                         .table()
                         .select((
                             blocks.hash(),
                             blocks.number(),
                             blocks.parent_hash(),
-                            sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                            (
+                                sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                                blocks.data_zstd(has_zstd),
+                            ),
                         ))
-                        .filter(
-                            blocks
-                                .number()
-                                .eq_any(Vec::from_iter(numbers.iter().map(|&n| n as i64))),
-                        )
-                        .load::<(BlockHash, i64, BlockHash, json::Value)>(conn)
-                        .await
-                }
-            }?;
+                        .filter(blocks.number().eq_any(&numbers))
+                        .load::<(BlockHash, i64, BlockHash, BlockData)>(conn)
+                        .await?;
+                    let data = rows.iter().map(|(_, _, _, (data, _))| data);
+                    if !blocks.missed_zstd(conn, has_zstd, data).await? {
+                        break rows;
+                    }
+                },
+            };
 
-            Ok(x.into_iter()
-                .map(|(hash, nr, parent, data)| {
-                    JsonBlock::new(BlockPtr::new(hash, nr as i32), parent, Some(data))
-                })
-                .collect())
+            // Callers rely on seeing every block with a given number; if we can
+            // not read one of them, do not return any block with that number
+            let mut blocks = Vec::new();
+            let mut unreadable = HashSet::new();
+            for row in x {
+                let number = row.1 as BlockNumber;
+                match json_block(logger, row) {
+                    Some(block) => blocks.push(block),
+                    None => {
+                        unreadable.insert(number);
+                    }
+                }
+            }
+            blocks.retain(|block| !unreadable.contains(&block.ptr.number));
+            Ok(blocks)
         }
 
         pub(super) async fn blocks(
             &self,
+            logger: &Logger,
             conn: &mut AsyncPgConnection,
             chain: &str,
             hashes: &[BlockHash],
@@ -717,38 +873,46 @@ mod data {
                             b::hash,
                             b::number,
                             b::parent_hash,
-                            sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                            (
+                                sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                                sql::<Nullable<Bytea>>("null::bytea"),
+                            ),
                         ))
                         .filter(b::network_name.eq(chain))
                         .filter(
                             b::hash
                                 .eq_any(Vec::from_iter(hashes.iter().map(|h| format!("{:x}", h)))),
                         )
-                        .load::<(BlockHash, i64, BlockHash, json::Value)>(conn)
-                        .await
+                        .load::<(BlockHash, i64, BlockHash, BlockData)>(conn)
+                        .await?
                 }
                 Storage::Private(Schema { blocks, .. }) => {
-                    blocks
-                        .table()
-                        .select((
-                            blocks.hash(),
-                            blocks.number(),
-                            blocks.parent_hash(),
-                            sql::<Jsonb>("coalesce(data -> 'block', data)"),
-                        ))
-                        .filter(
-                            blocks
-                                .hash()
-                                .eq_any(Vec::from_iter(hashes.iter().map(|h| h.as_slice()))),
-                        )
-                        .load::<(BlockHash, i64, BlockHash, json::Value)>(conn)
-                        .await
+                    let hashes = Vec::from_iter(hashes.iter().map(|h| h.as_slice()));
+                    loop {
+                        let has_zstd = blocks.has_zstd(conn).await?;
+                        let rows = blocks
+                            .table()
+                            .select((
+                                blocks.hash(),
+                                blocks.number(),
+                                blocks.parent_hash(),
+                                (
+                                    sql::<Jsonb>("coalesce(data -> 'block', data)"),
+                                    blocks.data_zstd(has_zstd),
+                                ),
+                            ))
+                            .filter(blocks.hash().eq_any(&hashes))
+                            .load::<(BlockHash, i64, BlockHash, BlockData)>(conn)
+                            .await?;
+                        let data = rows.iter().map(|(_, _, _, (data, _))| data);
+                        if !blocks.missed_zstd(conn, has_zstd, data).await? {
+                            break rows;
+                        }
+                    }
                 }
-            }?;
+            };
             Ok(x.into_iter()
-                .map(|(hash, nr, parent, data)| {
-                    JsonBlock::new(BlockPtr::new(hash, nr as i32), parent, Some(data))
-                })
+                .filter_map(|row| json_block(logger, row))
                 .collect())
         }
 
@@ -1178,6 +1342,7 @@ mod data {
         /// matches the `root`.
         pub(super) async fn ancestor_block(
             &self,
+            logger: &Logger,
             conn: &mut AsyncPgConnection,
             block_ptr: BlockPtr,
             offset: BlockNumber,
@@ -1261,15 +1426,25 @@ mod data {
 
                     match block {
                         None => None,
-                        Some(block) => Some((
-                            blocks
-                                .table()
-                                .filter(blocks.hash().eq(&block.hash))
-                                .select(blocks.data())
-                                .first::<json::Value>(conn)
-                                .await?,
-                            BlockPtr::from((block.hash, block.number)),
-                        )),
+                        Some(block) => {
+                            let data = loop {
+                                let has_zstd = blocks.has_zstd(conn).await?;
+                                let data = blocks
+                                    .table()
+                                    .filter(blocks.hash().eq(&block.hash))
+                                    .select((blocks.data(), blocks.data_zstd(has_zstd)))
+                                    .first::<BlockData>(conn)
+                                    .await?;
+                                if !blocks
+                                    .missed_zstd(conn, has_zstd, std::iter::once(&data.0))
+                                    .await?
+                                {
+                                    break data;
+                                }
+                            };
+                            block_data(logger, block.number, &block.hash, data)
+                                .map(|data| (data, BlockPtr::from((block.hash, block.number))))
+                        }
                     }
                 }
             };
@@ -2612,7 +2787,10 @@ impl ChainStore {
     ) -> Result<Vec<JsonBlock>, StoreError> {
         let cutoff = self.cache_cutoff().await;
         let mut conn = self.pool.get_permitted().await?;
-        let values = self.storage.blocks(&mut conn, &self.chain, &hashes).await?;
+        let values = self
+            .storage
+            .blocks(&self.logger, &mut conn, &self.chain, &hashes)
+            .await?;
         Ok(values
             .into_iter()
             .filter(|b| b.ptr.block_number() >= cutoff)
@@ -2627,7 +2805,7 @@ impl ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         let values = self
             .storage
-            .block_ptrs_by_numbers(&mut conn, &self.chain, &numbers)
+            .block_ptrs_by_numbers(&self.logger, &mut conn, &self.chain, &numbers)
             .await?;
 
         let mut block_map = BTreeMap::new();
@@ -3055,7 +3233,7 @@ impl ChainStoreTrait for ChainStore {
                 let mut conn = this.pool.get_permitted().await?;
                 let json_result = this
                     .storage
-                    .ancestor_block(&mut conn, block_ptr_clone, offset, root_clone)
+                    .ancestor_block(&this.logger, &mut conn, block_ptr_clone, offset, root_clone)
                     .await
                     .map_err(StoreError::from)?;
 

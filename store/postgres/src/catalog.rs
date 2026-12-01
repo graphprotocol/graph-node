@@ -459,6 +459,36 @@ pub async fn table_exists(
     Ok(!result.is_empty())
 }
 
+pub(crate) async fn table_has_column(
+    conn: &mut AsyncPgConnection,
+    namespace: &str,
+    table: &str,
+    column: &str,
+) -> Result<bool, StoreError> {
+    #[derive(QueryableByName)]
+    struct Exists {
+        #[diesel(sql_type = Bool)]
+        exists: bool,
+    }
+
+    let Exists { exists } = sql_query(
+        "select exists (select 1 \
+                          from pg_attribute a, pg_class c, pg_namespace n \
+                         where n.nspname = $1 \
+                           and c.relnamespace = n.oid \
+                           and c.relname = $2 \
+                           and a.attrelid = c.oid \
+                           and a.attname = $3 \
+                           and not a.attisdropped) as exists",
+    )
+    .bind::<Text, _>(namespace)
+    .bind::<Text, _>(table)
+    .bind::<Text, _>(column)
+    .get_result(conn)
+    .await?;
+    Ok(exists)
+}
+
 pub async fn supports_proof_of_indexing(
     conn: &mut AsyncPgConnection,
     namespace: &Namespace,

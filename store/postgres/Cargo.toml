@@ -41,6 +41,7 @@ thiserror = { workspace = true }
 serde_yaml.workspace = true
 arrow = { workspace = true }
 parquet = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 clap.workspace = true
