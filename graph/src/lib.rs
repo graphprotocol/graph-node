@@ -35,6 +35,9 @@ pub mod ipfs;
 
 pub mod tls;
 
+/// Opt-in OpenTelemetry tracing.
+pub mod telemetry;
+
 pub mod abi;
 
 /// Wrapper for spawning tasks that abort on panic, which is our default.
