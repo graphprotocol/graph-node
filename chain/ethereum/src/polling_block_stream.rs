@@ -557,7 +557,7 @@ impl Stream for PollingBlockStream {
                             self.consecutive_err_count += 1;
 
                             // Pause before trying again
-                            let secs = (5 * self.consecutive_err_count).max(120) as u64;
+                            let secs = retry_delay_secs(self.consecutive_err_count);
 
                             self.state = BlockStreamState::RetryAfterDelay(Box::pin(
                                 tokio::time::sleep(Duration::from_secs(secs)).map(Ok),
@@ -622,5 +622,23 @@ impl Stream for PollingBlockStream {
         };
 
         result.map_err(BlockStreamError::from)
+    }
+}
+
+/// Seconds to wait before retrying after `consecutive_err_count` consecutive errors.
+fn retry_delay_secs(consecutive_err_count: u32) -> u64 {
+    (5 * consecutive_err_count).min(120) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_delay_secs;
+
+    #[test]
+    fn retry_delay_grows_and_is_capped() {
+        assert_eq!(retry_delay_secs(1), 5);
+        assert_eq!(retry_delay_secs(2), 10);
+        assert_eq!(retry_delay_secs(24), 120);
+        assert_eq!(retry_delay_secs(1000), 120);
     }
 }
