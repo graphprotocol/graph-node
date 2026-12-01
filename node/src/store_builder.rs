@@ -9,11 +9,10 @@ use graph::{
     util::security::SafeDisplay,
 };
 use graph_store_postgres::{
-    BlockCompression, BlockStore as DieselBlockStore,
-    ChainHeadUpdateListener as PostgresChainHeadUpdateListener, ChainStoreConfig,
-    ChainStoreMetrics, ConnectionPool, ForeignServer, NotificationSender, PRIMARY_SHARD,
-    PoolCoordinator, PoolRole, Shard as ShardName, Store as DieselStore, SubgraphStore,
-    SubscriptionManager,
+    BlockStore as DieselBlockStore, ChainHeadUpdateListener as PostgresChainHeadUpdateListener,
+    ChainStoreConfig, ChainStoreMetrics, ConnectionPool, ForeignServer, NotificationSender,
+    PRIMARY_SHARD, PoolCoordinator, PoolRole, Shard as ShardName, Store as DieselStore,
+    SubgraphStore, SubscriptionManager,
 };
 
 use crate::config::{Config, Shard};
@@ -70,7 +69,7 @@ impl StoreBuilder {
                 network: name.to_string(),
                 shard,
                 cache_size: chain.cache_size,
-                compression: BlockCompression::None,
+                compression: chain.block_compression.unwrap_or_default(),
             };
             (name.to_string(), chain_config)
         }));
