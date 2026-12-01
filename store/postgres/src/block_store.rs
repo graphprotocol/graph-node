@@ -21,7 +21,7 @@ use graph::{internal_error, prelude::CheapClone};
 use graph::{prelude::StoreError, util::timed_cache::TimedCache};
 
 use crate::{
-    AsyncPgConnection, ChainStore, NotificationSender, PRIMARY_SHARD, Shard,
+    AsyncPgConnection, BlockCompression, ChainStore, NotificationSender, PRIMARY_SHARD, Shard,
     chain_head_listener::ChainHeadUpdateSender,
     chain_store::{ChainStoreMetrics, Storage},
     pool::ConnectionPool,
@@ -215,6 +215,7 @@ pub struct ChainStoreConfig {
     pub network: String,
     pub shard: Shard,
     pub cache_size: BlockNumber,
+    pub compression: BlockCompression,
 }
 
 impl ChainStoreConfig {
@@ -224,6 +225,7 @@ impl ChainStoreConfig {
             network,
             shard: PRIMARY_SHARD.clone(),
             cache_size: BLOCK_CACHE_SIZE,
+            compression: BlockCompression::None,
         }
     }
 }
@@ -400,7 +402,11 @@ impl BlockStore {
         );
         let ident = chain.network_identifier()?;
         let logger = self.logger.new(o!("network" => chain.name.clone()));
-        let ChainStoreConfig { cache_size, .. } = self
+        let ChainStoreConfig {
+            cache_size,
+            compression: block_compression,
+            ..
+        } = self
             .chains
             .iter()
             .find(|config| config.network == chain.name)
@@ -415,6 +421,7 @@ impl BlockStore {
             ENV_VARS.store.recent_blocks_cache_capacity,
             self.chain_store_metrics.clone(),
             cache_size,
+            block_compression,
         );
         if create {
             store.create(&ident).await?;

@@ -57,6 +57,7 @@ pub mod layout_for_tests {
     }
 }
 
+pub use self::block_compression::BlockCompression;
 pub use self::block_store::primary::{add_chain, find_chain, update_chain_name};
 pub use self::block_store::{BlockStore, ChainStoreConfig};
 pub use self::chain_head_listener::ChainHeadUpdateListener;

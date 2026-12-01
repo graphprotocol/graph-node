@@ -38,6 +38,7 @@ use graph::{ensure, internal_error};
 
 use self::recent_blocks_cache::RecentBlocksCache;
 use crate::AsyncPgConnection;
+use crate::block_compression::BlockCompression;
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{chain_head_listener::ChainHeadUpdateSender, pool::ConnectionPool};
 
@@ -125,7 +126,7 @@ pub use data::Storage;
 
 /// Encapuslate access to the blocks table for a chain.
 mod data {
-    use crate::block_compression as zstd;
+    use crate::block_compression::{self as zstd, BlockCompression};
     use crate::diesel::dsl::IntervalDsl;
     use crate::{AsyncPgConnection, catalog};
     use diesel::dsl::sql;
@@ -145,7 +146,7 @@ mod data {
         sql_types::{BigInt, Bytea, Integer, Jsonb},
         update,
     };
-    use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
+    use diesel_async::{AsyncConnection, RunQueryDsl, SimpleAsyncConnection};
     use graph::blockchain::{Block, BlockHash};
     use graph::data::store::scalar::Bytes;
     use graph::internal_error;
@@ -154,7 +155,7 @@ mod data {
     use graph::prelude::transaction_receipt::LightTransactionReceipt;
     use graph::prelude::{
         BlockNumber, BlockPtr, CachedEthereumCall, Error, Logger, StoreError, error, info,
-        serde_json as json,
+        serde_json as json, warn,
     };
 
     use std::collections::HashMap;
@@ -164,7 +165,7 @@ mod data {
     use std::str::FromStr;
     use std::sync::Arc;
 
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use crate::transaction_receipt::{BlockReceipts, RawTransactionReceipt};
 
@@ -271,10 +272,52 @@ mod data {
     #[derive(Clone, Debug, Default)]
     struct ZstdColumn {
         exists: Arc<RwLock<Option<bool>>>,
+        /// When we last looked for the column because we want to use it
+        last_check: Arc<RwLock<Option<Instant>>>,
+        /// When we last tried to add the column and how long to wait after that
+        last_attempt: Arc<RwLock<Option<(Instant, Duration)>>>,
     }
 
     impl ZstdColumn {
         const NAME: &'static str = "data_zstd";
+
+        /// While we wait for the lock to add the column, all other queries on
+        /// the table have to wait, too. This must be longer than the default
+        /// `deadlock_timeout` of 1s, or Postgres won't cancel autovacuum for us
+        const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+        /// Wait this long before checking again whether somebody else added the
+        /// column
+        const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+        /// Wait this long before trying again to add the column, and twice as
+        /// long after each attempt up to the maximum
+        const MIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+        const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+        /// Return `true` if enough time has passed since the last check for the
+        /// column, and note that another check is being made
+        fn start_check(&self) -> bool {
+            let mut last_check = self.last_check.write();
+            let start = last_check.is_none_or(|last| last.elapsed() >= Self::CHECK_INTERVAL);
+            if start {
+                *last_check = Some(Instant::now());
+            }
+            start
+        }
+
+        /// Return `true` if enough time has passed since the last attempt to add
+        /// the column, and note that another attempt is being made
+        fn start_attempt(&self) -> bool {
+            let mut last_attempt = self.last_attempt.write();
+            let wait = match *last_attempt {
+                Some((last, wait)) if last.elapsed() < wait => return false,
+                Some((_, wait)) => (2 * wait).min(Self::MAX_RETRY_INTERVAL),
+                None => Self::MIN_RETRY_INTERVAL,
+            };
+            *last_attempt = Some((Instant::now(), wait));
+            true
+        }
 
         async fn exists(
             &self,
@@ -297,7 +340,11 @@ mod data {
             let exists =
                 catalog::table_has_column(conn, namespace, BlocksTable::TABLE_NAME, Self::NAME)
                     .await?;
-            *self.exists.write() = Some(exists);
+            // Nothing removes the column; another task must have found or added
+            // it after our query if that did not see it
+            let mut known = self.exists.write();
+            let exists = exists || *known == Some(true);
+            *known = Some(exists);
             Ok(exists)
         }
     }
@@ -403,10 +450,17 @@ mod data {
         ptr: BlockPtr,
         parent_hash: BlockHash,
         data: json::Value,
+        data_zstd: Option<Vec<u8>>,
     }
 
     impl EncodedBlock {
-        pub(super) fn new(block: &dyn Block) -> Self {
+        /// Compress the block. Log if that is not possible and leave it
+        /// uncompressed
+        pub(super) async fn new(
+            logger: &Logger,
+            block: &dyn Block,
+            compression: BlockCompression,
+        ) -> Self {
             // Hash indicating 'no parent'. It seems to be customary at
             // least on EVM-compatible chains to fill the parent hash of the
             // genesis block with this value
@@ -418,11 +472,45 @@ mod data {
                 BlockHash::try_from(NO_PARENT).expect("NO_PARENT is a valid hash")
             });
             let data = block.data().expect("Failed to serialize block");
+            let (data, data_zstd) = Self::compress(logger, &ptr, data, compression).await;
             EncodedBlock {
                 ptr,
                 parent_hash,
                 data,
+                data_zstd,
             }
+        }
+
+        async fn compress(
+            logger: &Logger,
+            ptr: &BlockPtr,
+            data: json::Value,
+            compression: BlockCompression,
+        ) -> BlockData {
+            if compression == BlockCompression::None {
+                return (data, None);
+            }
+            let data = Arc::new(data);
+            // High compression levels can take a long time for large blocks
+            let encoded = graph::spawn_blocking_allow_panic({
+                let data = data.clone();
+                move || compression.encode(&data)
+            })
+            .await
+            .map_err(Error::from)
+            .and_then(|encoded| encoded);
+
+            match encoded {
+                Ok(Some((data, data_zstd))) => return (data, Some(data_zstd)),
+                Ok(None) => {}
+                Err(e) => {
+                    error!(logger, "Failed to compress block; storing it uncompressed";
+                           "block_number" => ptr.number,
+                           "block_hash" => ptr.hash_hex(),
+                           "error" => e.to_string());
+                }
+            }
+            (Arc::unwrap_or_clone(data), None)
         }
     }
 
@@ -692,6 +780,10 @@ mod data {
         const PREFIX: &'static str = "chain";
         const PUBLIC: &'static str = "public";
 
+        pub(super) fn is_shared(&self) -> bool {
+            matches!(self, Storage::Shared)
+        }
+
         pub fn new(s: String) -> Result<Self, String> {
             if s.as_str() == Self::PUBLIC {
                 return Ok(Self::Shared);
@@ -864,6 +956,7 @@ mod data {
                 ptr,
                 parent_hash,
                 data,
+                data_zstd,
             } = block;
             let number = ptr.number as i64;
             let hash = ptr.hash;
@@ -897,6 +990,30 @@ mod data {
                             .await?;
                     }
                 }
+                // Never drop compressed data, even if we now think that the
+                // column for it does not exist
+                Storage::Private(Schema { blocks, .. })
+                    if data_zstd.is_some() || blocks.has_zstd(conn).await? =>
+                {
+                    let on_conflict = if overwrite {
+                        "do update set number = $2, parent_hash = $3, data = $4, data_zstd = $5"
+                    } else {
+                        "do nothing"
+                    };
+                    sql_query(format!(
+                        "insert into {}(hash, number, parent_hash, data, data_zstd) \
+                         values ($1, $2, $3, $4, $5) \
+                             on conflict(hash) {on_conflict}",
+                        blocks.qname
+                    ))
+                    .bind::<Bytea, _>(hash.as_slice())
+                    .bind::<BigInt, _>(number)
+                    .bind::<Bytea, _>(parent_hash.as_slice())
+                    .bind::<Jsonb, _>(data)
+                    .bind::<Nullable<Bytea>, _>(data_zstd)
+                    .execute(conn)
+                    .await?;
+                }
                 Storage::Private(Schema { blocks, .. }) => {
                     let query = if overwrite {
                         format!(
@@ -924,6 +1041,68 @@ mod data {
                 }
             };
             Ok(())
+        }
+
+        /// Return whether we can store compressed blocks if we can tell without
+        /// asking the database
+        pub(super) fn can_compress(&self) -> Option<bool> {
+            let Storage::Private(Schema { blocks, .. }) = self else {
+                return Some(false);
+            };
+            let column = &blocks.zstd_column;
+            let exists = *column.exists.read();
+            match exists {
+                Some(true) => Some(true),
+                _ if column.start_check() => None,
+                _ => Some(false),
+            }
+        }
+
+        /// Make it possible to store compressed blocks by adding the column for
+        /// them. Return `false` if that does not work right now and blocks need
+        /// to be stored uncompressed
+        pub(super) async fn prepare_compression(
+            &self,
+            logger: &Logger,
+            conn: &mut AsyncPgConnection,
+        ) -> Result<bool, StoreError> {
+            let Storage::Private(Schema { blocks, .. }) = self else {
+                return Ok(false);
+            };
+            let column = &blocks.zstd_column;
+            if column.check(conn, &blocks.namespace).await? {
+                return Ok(true);
+            }
+            if !column.start_attempt() {
+                return Ok(false);
+            }
+            let res = conn
+                .transaction::<_, StoreError, _>(async |conn| {
+                    conn.batch_execute(&format!(
+                        "set local lock_timeout = {timeout}; \
+                         alter table {qname} \
+                           add column if not exists {name} bytea, \
+                           alter column {name} set storage external",
+                        timeout = ZstdColumn::LOCK_TIMEOUT.as_millis(),
+                        qname = blocks.qname,
+                        name = ZstdColumn::NAME
+                    ))
+                    .await?;
+                    Ok(())
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    info!(logger, "Added column for compressed blocks"; "table" => &blocks.qname);
+                    column.check(conn, &blocks.namespace).await
+                }
+                Err(e) => {
+                    warn!(logger, "Failed to add column for compressed blocks; \
+                                   storing blocks uncompressed for now";
+                          "table" => &blocks.qname, "error" => e.to_string());
+                    Ok(false)
+                }
+            }
         }
 
         pub(super) async fn block_ptrs_by_numbers(
@@ -2690,6 +2869,8 @@ pub struct ChainStore {
     /// Number of blocks from chain head for which to keep block data cached.
     /// Used with `GRAPH_STORE_IGNORE_BLOCK_CACHE` to simulate block data eviction.
     cache_size: BlockNumber,
+    /// How to compress blocks when we write them to the database
+    block_compression: BlockCompression,
 }
 
 impl ChainStore {
@@ -2702,7 +2883,14 @@ impl ChainStore {
         recent_blocks_cache_capacity: usize,
         metrics: Arc<ChainStoreMetrics>,
         cache_size: BlockNumber,
+        block_compression: BlockCompression,
     ) -> Self {
+        if storage.is_shared() && block_compression != BlockCompression::None {
+            warn!(
+                logger,
+                "Ignoring `block_compression` since the chain uses storage that is shared with other chains"
+            );
+        }
         let recent_blocks_cache =
             RecentBlocksCache::new(recent_blocks_cache_capacity, chain.clone(), metrics.clone());
         let blocks_by_hash_cache = HerdCache::new(format!("chain_{}_blocks_by_hash", chain));
@@ -2723,7 +2911,29 @@ impl ChainStore {
             chain_head_ptr_cache,
             chain_head_ptr_herd,
             cache_size,
+            block_compression,
         }
+    }
+
+    /// Prepare `block` for writing to the database. Since that can take a while,
+    /// it should happen before getting a connection
+    async fn encode_block(&self, block: &dyn Block) -> Result<data::EncodedBlock, StoreError> {
+        let mut compression = self.block_compression;
+        if compression != BlockCompression::None {
+            let can_compress = match self.storage.can_compress() {
+                Some(can_compress) => can_compress,
+                None => {
+                    let mut conn = self.pool.get_permitted().await?;
+                    self.storage
+                        .prepare_compression(&self.logger, &mut conn)
+                        .await?
+                }
+            };
+            if !can_compress {
+                compression = BlockCompression::None;
+            }
+        }
+        Ok(data::EncodedBlock::new(&self.logger, block, compression).await)
     }
 
     /// Return the block number below which blocks should be treated as
@@ -3090,6 +3300,27 @@ impl ChainStore {
         .await
     }
 
+    /// Return a chain store for the same chain that compresses blocks
+    #[cfg(debug_assertions)]
+    pub fn with_block_compression_for_tests(
+        &self,
+        metrics: Arc<ChainStoreMetrics>,
+        block_compression: BlockCompression,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(
+            self.logger.clone(),
+            self.chain.clone(),
+            // Do not share what we know about the column for compressed blocks
+            data::Storage::new(self.storage.to_string()).expect("the namespace is valid"),
+            self.chain_head_update_sender.clone(),
+            self.pool.clone(),
+            ENV_VARS.store.recent_blocks_cache_capacity,
+            metrics,
+            self.cache_size,
+            block_compression,
+        ))
+    }
+
     /// Helper for tests that need to directly modify the tables for the
     /// chain store
     #[cfg(debug_assertions)]
@@ -3198,7 +3429,7 @@ impl ChainHeadStore for ChainStore {
         let ptr = block.ptr();
         let hash = ptr.hash_hex();
         let number = ptr.number as i64; //block height
-        let block = data::EncodedBlock::new(block.as_ref());
+        let block = self.encode_block(block.as_ref()).await?;
 
         //this will send an update via postgres, channel: chain_head_updates
         self.chain_head_update_sender.send(&hash, number).await?;
@@ -3243,7 +3474,7 @@ impl ChainStoreTrait for ChainStore {
             self.recent_blocks_cache.insert_json_block(json_block);
         }
 
-        let block = data::EncodedBlock::new(block.as_ref());
+        let block = self.encode_block(block.as_ref()).await?;
         let mut conn = self.pool.get_permitted().await?;
         conn.transaction(async |conn| {
             self.storage
@@ -3261,7 +3492,7 @@ impl ChainStoreTrait for ChainStore {
         for blocks in blocks.chunks(BATCH_SIZE) {
             let mut encoded = Vec::with_capacity(blocks.len());
             for block in blocks {
-                encoded.push(data::EncodedBlock::new(*block));
+                encoded.push(self.encode_block(*block).await?);
             }
             let mut conn = self.pool.get_permitted().await?;
             for block in encoded {

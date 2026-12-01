@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use graph::cheap_clone::CheapClone;
 use graph::prelude::alloy;
-use graph::prelude::{BlockNumber, QueryStoreManager, QueryTarget};
+use graph::prelude::{BlockNumber, MetricsRegistry, QueryStoreManager, QueryTarget};
 use graph::prelude::{anyhow::Error, anyhow::anyhow};
 use graph::{components::store::BlockStore as _, prelude::DeploymentHash};
 use graph::{
@@ -21,13 +21,14 @@ use graph::{
     prelude::EthereumCallCache as _,
 };
 use graph_store_postgres::Store as DieselStore;
+use graph_store_postgres::{BlockCompression, ChainStoreMetrics};
 use graph_store_postgres::{ChainStore as DieselChainStore, layout_for_tests::FAKE_NETWORK_SHARED};
 
 use test_store::block_store::{
     BLOCK_FIVE, BLOCK_FIVE_AFTER_SKIP, BLOCK_FOUR, BLOCK_FOUR_SKIPPED_2_AND_3, BLOCK_ONE,
     BLOCK_ONE_NO_PARENT, BLOCK_ONE_SIBLING, BLOCK_THREE, BLOCK_THREE_NO_PARENT,
-    BLOCK_THREE_TIMESTAMP, BLOCK_TWO, BLOCK_TWO_NO_PARENT, FakeBlock, FakeBlockList, GENESIS_BLOCK,
-    NO_PARENT,
+    BLOCK_THREE_TIMESTAMP, BLOCK_THREE_TIMESTAMP_FIREHOSE, BLOCK_TWO, BLOCK_TWO_NO_PARENT,
+    FakeBlock, FakeBlockList, GENESIS_BLOCK, NO_PARENT,
 };
 use test_store::*;
 
@@ -701,6 +702,63 @@ async fn restore_column(store: &DieselChainStore, namespace: &str) {
     .await;
 }
 
+/// Return the storage type of the column for compressed blocks if it exists
+async fn column_storage(store: &DieselChainStore, namespace: &str) -> Option<String> {
+    use diesel::OptionalExtension as _;
+
+    #[derive(diesel::QueryableByName)]
+    struct Storage {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        storage: String,
+    }
+
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    diesel::sql_query(format!(
+        "select attstorage::text as storage from pg_attribute
+          where attrelid = '{namespace}.blocks'::regclass and attname = 'data_zstd'"
+    ))
+    .get_result::<Storage>(&mut conn)
+    .await
+    .optional()
+    .unwrap()
+    .map(|s| s.storage)
+}
+
+/// Return a chain store that compresses blocks
+fn compressing_store(
+    store: &DieselChainStore,
+    compression: BlockCompression,
+) -> Arc<DieselChainStore> {
+    let metrics = Arc::new(ChainStoreMetrics::new(Arc::new(MetricsRegistry::mock())));
+    store.with_block_compression_for_tests(metrics, compression)
+}
+
+#[derive(diesel::QueryableByName, Debug)]
+struct RawBlock {
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    data: serde_json::Value,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bytea>)]
+    data_zstd: Option<Vec<u8>>,
+}
+
+impl RawBlock {
+    fn is_compressed(&self) -> bool {
+        self.data.get("__zstd") == Some(&serde_json::Value::Bool(true)) && self.data_zstd.is_some()
+    }
+}
+
+/// Read what is stored in the database for `block`
+async fn raw_block(store: &DieselChainStore, namespace: &str, block: &FakeBlock) -> RawBlock {
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    diesel::sql_query(format!(
+        "select data, data_zstd from {namespace}.blocks where hash = $1"
+    ))
+    .bind::<diesel::sql_types::Bytea, _>(block.block_hash().as_slice())
+    .get_result(&mut conn)
+    .await
+    .unwrap()
+}
+
 /// Return the namespace with the tables for the chain. Returns `None` if the
 /// chain uses the tables that are shared between chains
 async fn private_namespace(store: &DieselChainStore) -> Option<String> {
@@ -787,6 +845,86 @@ async fn read_block(store: &Arc<DieselChainStore>, block: &FakeBlock) -> Option<
     blocks
         .pop()
         .map(|block| format!("{:x}", block.light_block().hash()))
+}
+
+#[test]
+fn write_compressed_block() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            // Shared storage can not compress blocks and ignores the setting
+            let zstd_store = compressing_store(&store, BlockCompression::Zstd(1));
+            let block = Arc::new(BLOCK_THREE_TIMESTAMP.clone());
+            zstd_store.upsert_block(block).await.unwrap();
+            assert_eq!(
+                Some(BLOCK_THREE_TIMESTAMP.hash.clone()),
+                read_block(&store, &BLOCK_THREE_TIMESTAMP).await
+            );
+            return;
+        };
+        let store = store_with_column(&store, &diesel_store, &nsp).await;
+        let zstd_store = compressing_store(&store, BlockCompression::Zstd(1));
+        let block = &*BLOCK_THREE_TIMESTAMP;
+
+        let light: Vec<&dyn graph::blockchain::Block> = vec![block];
+        zstd_store.upsert_light_blocks(&light).await.unwrap();
+        assert!(raw_block(&store, &nsp, block).await.is_compressed());
+
+        // Read with a store that has not seen the block yet
+        assert_eq!(Some(block.hash.clone()), read_block(&store, block).await);
+        let (_, number, timestamp, _) = store
+            .block_number(&block.block_hash())
+            .await
+            .unwrap()
+            .expect("the block exists");
+        assert_eq!((block.number, Some(1657712166)), (number, timestamp));
+
+        // Light blocks do not overwrite existing blocks
+        store.upsert_light_blocks(&light).await.unwrap();
+        assert!(raw_block(&store, &nsp, block).await.is_compressed());
+
+        // Other blocks do, with and without compression
+        for compression in [BlockCompression::None, BlockCompression::Zstd(3)] {
+            compressing_store(&store, compression)
+                .upsert_block(Arc::new(block.clone()))
+                .await
+                .unwrap();
+            let raw = raw_block(&store, &nsp, block).await;
+            if compression == BlockCompression::None {
+                assert_eq!(block.data().unwrap(), raw.data);
+                assert_eq!(None, raw.data_zstd);
+            } else {
+                assert!(raw.is_compressed());
+            }
+        }
+
+        // The chain head is compressed, too
+        zstd_store
+            .cheap_clone()
+            .set_chain_head(Arc::new(BLOCK_FOUR.clone()), "cursor".to_string())
+            .await
+            .unwrap();
+        assert!(raw_block(&store, &nsp, &BLOCK_FOUR).await.is_compressed());
+    })
+}
+
+#[test]
+fn do_not_compress_shallow_blocks() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_with_column(&store, &diesel_store, &nsp).await;
+        let block = &*BLOCK_THREE_TIMESTAMP_FIREHOSE;
+        compressing_store(&store, BlockCompression::Zstd(1))
+            .upsert_block(Arc::new(block.clone()))
+            .await
+            .unwrap();
+        let raw = raw_block(&store, &nsp, block).await;
+        assert_eq!(block.data().unwrap(), raw.data);
+        assert_eq!(None, raw.data_zstd);
+    })
 }
 
 #[test]
@@ -969,6 +1107,67 @@ fn read_compressed_block_from_new_column() {
         let block = &*BLOCK_THREE_TIMESTAMP;
         insert_compressed_block(&store, &nsp, block, zstd(block)).await;
         assert_eq!(Some(block.hash.clone()), read_block(&store, block).await);
+    })
+}
+
+#[test]
+fn add_column_for_compressed_blocks() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+
+        let block = &*BLOCK_THREE_TIMESTAMP;
+        let uncompressed = store.upsert_block(Arc::new(block.clone())).await;
+        let storage_before = column_storage(&store, &nsp).await;
+        let compressed = compressing_store(&store, BlockCompression::Zstd(1))
+            .upsert_block(Arc::new(block.clone()))
+            .await;
+        let storage_after = column_storage(&store, &nsp).await;
+        restore_column(&store, &nsp).await;
+
+        uncompressed.unwrap();
+        compressed.unwrap();
+        assert_eq!(None, storage_before);
+        assert_eq!(Some("e".to_string()), storage_after);
+        assert!(raw_block(&store, &nsp, block).await.is_compressed());
+    })
+}
+
+#[test]
+fn store_blocks_uncompressed_while_column_is_missing() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        use diesel_async::{AsyncConnection as _, SimpleAsyncConnection as _};
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+        let zstd_store = compressing_store(&store, BlockCompression::Zstd(1));
+
+        // Reading from the table is enough to keep us from adding the column
+        let mut conn = store.get_conn_for_test().await.unwrap();
+        let res = conn
+            .transaction::<_, diesel::result::Error, _>(async |conn| {
+                conn.batch_execute(&format!("lock table {nsp}.blocks in access share mode"))
+                    .await?;
+                Ok(zstd_store
+                    .upsert_block(Arc::new(BLOCK_THREE_TIMESTAMP.clone()))
+                    .await)
+            })
+            .await;
+        let storage = column_storage(&store, &nsp).await;
+        restore_column(&store, &nsp).await;
+
+        res.unwrap().unwrap();
+        assert_eq!(None, storage);
+        assert_eq!(
+            Some(BLOCK_THREE_TIMESTAMP.hash.clone()),
+            read_block(&store, &BLOCK_THREE_TIMESTAMP).await
+        );
     })
 }
 
