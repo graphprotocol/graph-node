@@ -1774,8 +1774,7 @@ mod data {
                 Storage::Private(Schema { call_meta, .. }) => call_meta.qname.as_str(),
             };
             let query = format!(
-                "select extract(day from current_date - accessed_at)::int8 + 1\
-                        as effective_ttl \
+                "select (current_date - accessed_at)::int8 as effective_ttl \
                    from {meta_table} \
                   where accessed_at < current_date - $1 * interval '1 day' \
                   order by accessed_at asc \
