@@ -398,6 +398,34 @@ mod data {
         }
     }
 
+    /// A block in the form in which we write it to the database
+    pub(super) struct EncodedBlock {
+        ptr: BlockPtr,
+        parent_hash: BlockHash,
+        data: json::Value,
+    }
+
+    impl EncodedBlock {
+        pub(super) fn new(block: &dyn Block) -> Self {
+            // Hash indicating 'no parent'. It seems to be customary at
+            // least on EVM-compatible chains to fill the parent hash of the
+            // genesis block with this value
+            const NO_PARENT: &str =
+                "0000000000000000000000000000000000000000000000000000000000000000";
+
+            let ptr = block.ptr();
+            let parent_hash = block.parent_hash().unwrap_or_else(|| {
+                BlockHash::try_from(NO_PARENT).expect("NO_PARENT is a valid hash")
+            });
+            let data = block.data().expect("Failed to serialize block");
+            EncodedBlock {
+                ptr,
+                parent_hash,
+                data,
+            }
+        }
+    }
+
     /// Return the JSON for a block, uncompressing it if necessary. Log if that
     /// is not possible and return `None` to treat the block as not cached
     fn block_data(
@@ -829,21 +857,16 @@ mod data {
             &self,
             conn: &mut AsyncPgConnection,
             chain: &str,
-            block: &dyn Block,
+            block: EncodedBlock,
             overwrite: bool,
         ) -> Result<(), StoreError> {
-            // Hash indicating 'no parent'. It seems to be customary at
-            // least on EVM-compatible chains to fill the parent hash of the
-            // genesis block with this value
-            const NO_PARENT: &str =
-                "0000000000000000000000000000000000000000000000000000000000000000";
-
-            let number = block.number() as i64;
-            let data = block.data().expect("Failed to serialize block");
-            let hash = block.hash();
-            let parent_hash = block.parent_hash().unwrap_or_else(|| {
-                BlockHash::try_from(NO_PARENT).expect("NO_PARENT is a valid hash")
-            });
+            let EncodedBlock {
+                ptr,
+                parent_hash,
+                data,
+            } = block;
+            let number = ptr.number as i64;
+            let hash = ptr.hash;
 
             match self {
                 Storage::Shared => {
@@ -3175,6 +3198,7 @@ impl ChainHeadStore for ChainStore {
         let ptr = block.ptr();
         let hash = ptr.hash_hex();
         let number = ptr.number as i64; //block height
+        let block = data::EncodedBlock::new(block.as_ref());
 
         //this will send an update via postgres, channel: chain_head_updates
         self.chain_head_update_sender.send(&hash, number).await?;
@@ -3182,7 +3206,7 @@ impl ChainHeadStore for ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         conn.transaction(async |conn| {
             self.storage
-                .upsert_block(conn, &self.chain, block.as_ref(), true)
+                .upsert_block(conn, &self.chain, block, true)
                 .await?;
 
             update(n::table.filter(n::name.eq(&self.chain)))
@@ -3219,10 +3243,11 @@ impl ChainStoreTrait for ChainStore {
             self.recent_blocks_cache.insert_json_block(json_block);
         }
 
+        let block = data::EncodedBlock::new(block.as_ref());
         let mut conn = self.pool.get_permitted().await?;
         conn.transaction(async |conn| {
             self.storage
-                .upsert_block(conn, &self.chain, block.as_ref(), true)
+                .upsert_block(conn, &self.chain, block, true)
                 .await
         })
         .await
@@ -3230,11 +3255,20 @@ impl ChainStoreTrait for ChainStore {
     }
 
     async fn upsert_light_blocks(&self, blocks: &[&dyn Block]) -> Result<(), Error> {
-        let mut conn = self.pool.get_permitted().await?;
-        for block in blocks {
-            self.storage
-                .upsert_block(&mut conn, &self.chain, *block, false)
-                .await?;
+        // The number of blocks for which we hold the encoded form in memory
+        const BATCH_SIZE: usize = 10;
+
+        for blocks in blocks.chunks(BATCH_SIZE) {
+            let mut encoded = Vec::with_capacity(blocks.len());
+            for block in blocks {
+                encoded.push(data::EncodedBlock::new(*block));
+            }
+            let mut conn = self.pool.get_permitted().await?;
+            for block in encoded {
+                self.storage
+                    .upsert_block(&mut conn, &self.chain, block, false)
+                    .await?;
+            }
         }
         Ok(())
     }
