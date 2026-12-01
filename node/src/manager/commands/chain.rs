@@ -236,6 +236,20 @@ pub async fn update_chain_genesis(
     Ok(())
 }
 
+/// Moving a chain to the shard it already lives on is never useful: without a
+/// backup it would rename the only `ethereum_networks` row to `<chain>-old`
+/// and leave no row for `<chain>`, and with one it could half-apply a swap.
+fn check_target_shard(chain_name: &str, current: &Shard, target: &Shard) -> Result<(), Error> {
+    if current == target {
+        bail!(
+            "`{}` is already on shard `{}`; nothing to change",
+            chain_name,
+            target
+        );
+    }
+    Ok(())
+}
+
 pub async fn change_block_cache_shard(
     primary_store: ConnectionPool,
     store: BlockStore,
@@ -262,6 +276,7 @@ pub async fn change_block_cache_shard(
         .ok_or_else(|| anyhow!("unknown chain: {}", &chain_name))?;
     let ident = chain_store.chain_identifier().await?;
     let target_shard = Shard::new(shard)?;
+    check_target_shard(&chain_name, &old_shard, &target_shard)?;
 
     let reuse_existing_backup = match existing_backup.as_ref() {
         None => false,
@@ -398,4 +413,26 @@ pub async fn ingest(
         println!("    (also deleted {rows} duplicate row(s) with that number)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_shard_is_rejected() {
+        let shard = Shard::new("primary".to_string()).unwrap();
+        let err = check_target_shard("mainnet", &shard, &shard).unwrap_err();
+        assert!(
+            err.to_string().contains("already on shard `primary`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn other_shard_is_allowed() {
+        let a = Shard::new("primary".to_string()).unwrap();
+        let b = Shard::new("other".to_string()).unwrap();
+        assert!(check_target_shard("mainnet", &a, &b).is_ok());
+    }
 }
