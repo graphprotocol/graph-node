@@ -114,7 +114,13 @@ async fn run(
     logger: &Logger,
 ) -> anyhow::Result<()> {
     let cached_block =
-        steps::fetch_single_cached_block(*block_hash, chain_store.cheap_clone()).await?;
+        match steps::fetch_single_cached_block(*block_hash, chain_store.cheap_clone()).await? {
+            Some(cached_block) => cached_block,
+            None => {
+                eprintln!("block {block_hash} in the store is damaged");
+                return steps::delete_block(block_hash, &chain_store).await;
+            }
+        };
     let provider_block =
         steps::fetch_single_provider_block(block_hash, ethereum_adapter, logger).await?;
     let diff = steps::diff_block_pair(&cached_block, &provider_block)?;
@@ -185,15 +191,21 @@ mod steps {
 
     /// Queries the [`ChainStore`] for a cached block given a block hash.
     ///
-    /// Errors on a non-unary result.
+    /// Returns `None` if the block is damaged. Errors on a non-unary result.
     pub(super) async fn fetch_single_cached_block(
         block_hash: B256,
         chain_store: Arc<ChainStore>,
-    ) -> anyhow::Result<CachedBlock> {
-        let mut blocks = chain_store.blocks(vec![block_hash.into()]).await?;
+    ) -> anyhow::Result<Option<CachedBlock>> {
+        let mut blocks = chain_store
+            .cheap_clone()
+            .blocks(vec![block_hash.into()])
+            .await?;
         match blocks.len() {
+            // Blocks that are not damaged can be missing, too, for example because
+            // they don't have a body or are too far from the chain head
+            0 if chain_store.is_damaged_block(&block_hash).await? => Ok(None),
             0 => bail!("Failed to locate block with hash {} in store", block_hash),
-            1 => Ok(blocks.pop().unwrap()),
+            1 => Ok(Some(blocks.pop().unwrap())),
             _ => bail!("Found multiple blocks with hash {} in store", block_hash),
         }
     }

@@ -842,6 +842,28 @@ fn read_damaged_compressed_block() {
             .await
             .unwrap();
         assert!(ancestor.is_none());
+
+        for (block, damaged) in [
+            (block, true),
+            (&*BLOCK_FOUR, false),
+            (&*BLOCK_TWO, false),
+            (&*BLOCK_FIVE, false),
+        ] {
+            let act = store
+                .is_damaged_block(&block.block_hash().as_b256())
+                .await
+                .unwrap();
+            assert_eq!(damaged, act, "block {}", block.number);
+        }
+
+        // A block without any compressed data is damaged, too
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data_zstd = null where number = 4"),
+        )
+        .await;
+        let hash = BLOCK_FOUR.block_hash().as_b256();
+        assert!(store.is_damaged_block(&hash).await.unwrap());
     })
 }
 
