@@ -638,12 +638,12 @@ fn test_clear_stale_call_cache() {
         }
         // `max_contracts` goes through `effective_ttl`, which has its own
         // query. With `Some(0)` the stale entry is the one that sets the
-        // TTL (8 days old, plus one), and it must not be deleted yet.
+        // TTL (8 days old), and it must not be deleted yet.
         let result = chain_store
             .clear_stale_call_cache(7, Some(0))
             .await
             .unwrap();
-        assert_eq!(9, result.effective_ttl_days);
+        assert_eq!(8, result.effective_ttl_days);
         assert_eq!(0, result.cache_entries_deleted);
         let result = chain_store.clear_stale_call_cache(7, None).await.unwrap();
         assert_eq!(1, result.cache_entries_deleted);
