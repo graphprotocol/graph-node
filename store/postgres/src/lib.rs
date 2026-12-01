@@ -46,6 +46,7 @@ pub mod layout_for_tests {
     pub use crate::block_range::*;
     pub use crate::block_store::FAKE_NETWORK_SHARED;
     pub use crate::catalog::set_account_like;
+    pub use crate::notification_listener::{NotificationListener, SafeChannelName};
     pub use crate::primary::{
         Connection, EVENT_TAP, EVENT_TAP_ENABLED, Mirror, Namespace, make_dummy_site,
     };

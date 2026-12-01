@@ -184,7 +184,7 @@ impl NotificationListener {
                 let mut max_queue_size_seen = 0;
 
                 // Read notifications until the thread is to be terminated
-                while !terminate.load(Ordering::SeqCst) {
+                'listen: while !terminate.load(Ordering::SeqCst) {
                     if !connected {
                         conn = connect_and_listen(
                             &logger,
@@ -210,34 +210,21 @@ impl NotificationListener {
                     // we need to query the database again; avoiding this
                     // load would require that we use a second database
                     // connection to look up large notifications
-                    //
-                    // We batch notifications such that we do not wait for
-                    // longer than 500ms for new notifications to arrive,
-                    // but limit the size of each batch to 128 to guarantee
-                    // progress on a busy system
-                    let notifications: Vec<_> = conn
-                        .notifications()
-                        .timeout_iter(Duration::from_millis(500))
-                        .iterator()
-                        .take(128)
-                        .filter_map(|item| match item {
-                            Ok(msg) => Some(msg),
-                            Err(e) => {
-                                // When there's an error, process whatever
-                                // notifications we've picked up so far, and
-                                // cause the start of the loop to reconnect
-                                if connected {
-                                    let msg = format!("{}", e);
-                                    crit!(logger, "Error receiving message"; "error" => &msg);
-                                }
-                                connected = false;
-                                None
-                            }
-                        })
-                        .filter(|notification| notification.channel() == channel_name.0)
-                        .collect();
+                    let (notifications, error) = receive_notifications(&mut conn);
+                    if let Some(e) = error {
+                        // Process whatever notifications we've picked up
+                        // so far, and cause the start of the loop to
+                        // reconnect
+                        if connected {
+                            let msg = format!("{}", e);
+                            crit!(logger, "Error receiving message"; "error" => &msg);
+                        }
+                        connected = false;
+                    }
+                    let notifications = notifications
+                        .into_iter()
+                        .filter(|notification| notification.channel() == channel_name.0);
 
-                    // Read notifications until there hasn't been one for 500ms
                     for notification in notifications {
                         // Terminate the thread if desired
                         if terminate.load(Ordering::SeqCst) {
@@ -270,7 +257,7 @@ impl NotificationListener {
                                             "DB notification listener closed";
                                             "channel" => &channel_name.0,
                                         );
-                                        break;
+                                        break 'listen;
                                     }
                                 }
                             }
@@ -293,6 +280,56 @@ impl NotificationListener {
 
         (receiver, worker_handle, terminate_worker, worker_barrier)
     }
+}
+
+/// Wait up to 500ms for a notification, so that the caller checks
+/// regularly whether it should stop, and then take the notifications that
+/// have already arrived without waiting for more, at most 128 in all so
+/// that a busy channel cannot hold up that check. A notification is
+/// therefore passed on as soon as it arrives and never waits for later
+/// ones.
+///
+/// An error ends the collection and is returned with the notifications
+/// received before it, including those the client had already queued.
+fn receive_notifications(conn: &mut Client) -> (Vec<Notification>, Option<postgres::Error>) {
+    const WAIT: Duration = Duration::from_millis(500);
+    const MAX_NOTIFICATIONS: usize = 128;
+
+    let mut received = Vec::new();
+    let mut notifications = conn.notifications();
+    let first = notifications.timeout_iter(WAIT).next();
+    let error = match first {
+        Ok(Some(notification)) => {
+            received.push(notification);
+            let mut pending = notifications.iter();
+            loop {
+                if received.len() >= MAX_NOTIFICATIONS {
+                    break None;
+                }
+                match pending.next() {
+                    Ok(Some(notification)) => received.push(notification),
+                    Ok(None) => break None,
+                    Err(e) => break Some(e),
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(e) => Some(e),
+    };
+    if error.is_some() {
+        // Reading up to the error may have queued notifications in the
+        // client; the connection is about to be replaced, so take them
+        // now. Taking exactly as many as are queued only pops the queue
+        // and never reads from the failed connection again.
+        let queued = notifications.len();
+        let mut pending = notifications.iter();
+        for _ in 0..queued {
+            if let Ok(Some(notification)) = pending.next() {
+                received.push(notification);
+            }
+        }
+    }
+    (received, error)
 }
 
 impl Drop for NotificationListener {
