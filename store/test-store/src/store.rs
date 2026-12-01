@@ -661,6 +661,16 @@ pub fn all_shards() -> Vec<Shard> {
         .expect("all configured shard names are valid")
 }
 
+/// The connection URL of `shard` in the test configuration
+pub fn shard_connection_url(shard: &Shard) -> String {
+    CONFIG
+        .stores
+        .get(shard.as_str())
+        .expect("the shard is configured")
+        .connection
+        .clone()
+}
+
 fn build_store() -> (Arc<Store>, ConnectionPool, Config, Arc<SubscriptionManager>) {
     graph::tls::install_default_crypto_provider();
     let mut opt = Opt::default();
