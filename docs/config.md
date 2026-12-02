@@ -117,6 +117,28 @@ variable `GRAPH_STORE_IGNORE_BLOCK_CACHE` is set, blocks older than
 `cache_size` are treated as if they have no data. The value must be greater
 than the reorg threshold.
 
+The section-level setting `block_compression` controls how blocks are
+compressed when they are added to the block cache. Individual chains can
+override this value. The possible values are
+
+- `"none"`: leave compression to Postgres. This is the default.
+- `"zstd:<level>"`: compress blocks with zstd before storing them, at a level
+  from 1 to 19. We recommend `"zstd:1"` since higher levels use a lot more CPU.
+
+Setting this to anything other than `"none"` adds a column to the chain's
+`blocks` table if it does not have that column yet. That requires that the
+database user owns the table, and locks the table for a moment. If `graph-node`
+can not get that lock within 2 seconds, it tries again later and stores blocks
+uncompressed until that succeeds.
+
+Only blocks that are written after changing this setting are affected; blocks
+that are already in the cache can be read regardless of the setting. Before
+setting this to anything other than `"none"`, all nodes must run a version of
+`graph-node` that can read compressed blocks, as older versions will fetch
+compressed blocks from the chain's provider again each time they need them.
+The setting is ignored for chains whose blocks are stored in
+`public.ethereum_blocks`.
+
 The configuration for a chain `name` is specified in the section
 `[chains.<name>]`, with the following:
 
@@ -125,6 +147,8 @@ The configuration for a chain `name` is specified in the section
   (alternatively `near`, `cosmos`,`arweave`,`starknet`)
 - `cache_size`: number of blocks from the chain head for which to keep
   block data cached. Defaults to the section-level `cache_size`.
+- `block_compression`: how to compress blocks that are added to the block
+  cache. Defaults to the section-level `block_compression`.
 - `provider`: a list of providers for that chain
 
 Additionally, Ethereum chains support per-chain RPC tuning settings. When

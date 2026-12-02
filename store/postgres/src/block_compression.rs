@@ -2,8 +2,12 @@
 //! with a placeholder in `data` that keeps queries for the timestamp working
 //! and lets versions of `graph-node` without this code see a block without data
 
+use std::fmt;
+use std::str::FromStr;
+
 use graph::anyhow::{anyhow, ensure};
 use graph::prelude::{Error, serde_json as json};
+use serde::{Deserialize, Serialize};
 
 /// The key that distinguishes a placeholder from the JSON for a block. Readers
 /// delete blocks they can't uncompress, so a new format needs a new key
@@ -12,6 +16,105 @@ const PLACEHOLDER_KEY: &str = "__zstd";
 /// The largest uncompressed block we are willing to read, so that corrupted
 /// data can't make us run out of memory
 const MAX_BLOCK_SIZE: u64 = 512 * 1024 * 1024;
+
+/// How to store blocks that are added to the block cache
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum BlockCompression {
+    /// Leave compression to Postgres
+    #[default]
+    None,
+    /// Compress blocks with zstd at the given level before storing them
+    Zstd(i32),
+}
+
+impl BlockCompression {
+    /// Levels above this need a lot of memory to compress and uncompress
+    const MAX_LEVEL: i32 = 19;
+
+    /// Return what to store in `data` and `data_zstd` for a block whose JSON is
+    /// `block`, or `None` if the block should be stored as it is
+    pub(crate) fn encode(
+        &self,
+        block: &json::Value,
+    ) -> Result<Option<(json::Value, Vec<u8>)>, Error> {
+        let BlockCompression::Zstd(level) = self else {
+            return Ok(None);
+        };
+        let Some(placeholder) = placeholder(block) else {
+            return Ok(None);
+        };
+        let text = json::to_vec(block)?;
+        ensure!(
+            text.len() as u64 <= MAX_BLOCK_SIZE,
+            "the block is too large with {} bytes",
+            text.len()
+        );
+        Ok(Some((placeholder, compress(*level, &text)?)))
+    }
+}
+
+impl FromStr for BlockCompression {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if s == "none" {
+            return Ok(BlockCompression::None);
+        }
+        s.strip_prefix("zstd:")
+            .and_then(|level| level.parse().ok())
+            .filter(|level| (1..=Self::MAX_LEVEL).contains(level))
+            .map(BlockCompression::Zstd)
+            .ok_or_else(|| {
+                anyhow!(
+                    "invalid block compression `{s}`: must be `none` or `zstd:<level>` \
+                     with a level between 1 and {}",
+                    Self::MAX_LEVEL
+                )
+            })
+    }
+}
+
+impl TryFrom<String> for BlockCompression {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Self, Error> {
+        s.parse()
+    }
+}
+
+impl fmt::Display for BlockCompression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BlockCompression::None => write!(f, "none"),
+            BlockCompression::Zstd(level) => write!(f, "zstd:{level}"),
+        }
+    }
+}
+
+impl From<BlockCompression> for String {
+    fn from(compression: BlockCompression) -> Self {
+        compression.to_string()
+    }
+}
+
+/// Return the value for `data` for a compressed block, or `None` if the block
+/// should not be compressed
+fn placeholder(block: &json::Value) -> Option<json::Value> {
+    let inner = block.get("block").unwrap_or(block);
+    // The query that deletes blocks without a body looks inside `data`
+    if inner.get("data") == Some(&json::Value::Null) {
+        return None;
+    }
+    let timestamp = inner.get("timestamp").filter(|ts| ts.is_string())?;
+    Some(json::json!({ "timestamp": timestamp, PLACEHOLDER_KEY: true }))
+}
+
+fn compress(level: i32, text: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut compressor = zstd::bulk::Compressor::new(level)?;
+    compressor.include_checksum(true)?;
+    Ok(compressor.compress(text)?)
+}
 
 /// Return `true` if the block is in `data_zstd`. When this is `false`, ignore
 /// `data_zstd`: code that doesn't know about it leaves an outdated value behind
@@ -44,9 +147,53 @@ mod tests {
     }
 
     fn compress(value: &json::Value) -> Vec<u8> {
-        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
-        compressor.include_checksum(true).unwrap();
-        compressor.compress(&json::to_vec(value).unwrap()).unwrap()
+        super::compress(1, &json::to_vec(value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn parse_block_compression() {
+        let cases = [
+            ("none", BlockCompression::None),
+            ("zstd:1", BlockCompression::Zstd(1)),
+            ("zstd:19", BlockCompression::Zstd(19)),
+        ];
+        for (text, exp) in cases {
+            let act: BlockCompression = text.parse().unwrap();
+            assert_eq!(exp, act);
+            assert_eq!(text, act.to_string());
+        }
+        for text in ["", "zstd", "zstd:", "zstd:0", "zstd:20", "zstd:-1", "lz4:1"] {
+            text.parse::<BlockCompression>().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn encode_keeps_timestamp_and_block() {
+        let compression = BlockCompression::Zstd(1);
+        let full = json!({ "block": { "timestamp": "0x1", "hash": "0x2" },
+                           "transaction_receipts": [{ "status": "0x1" }] });
+        let light = full["block"].clone();
+
+        for block in [full, light] {
+            let (data, data_zstd) = compression.encode(&block).unwrap().unwrap();
+            assert!(is_placeholder(&data));
+            assert_eq!("0x1", data["timestamp"]);
+            assert_eq!(block, decompress(&data_zstd).unwrap());
+            assert_eq!(None, BlockCompression::None.encode(&block).unwrap());
+        }
+    }
+
+    #[test]
+    fn encode_skips_blocks_it_must_not_compress() {
+        let compression = BlockCompression::Zstd(1);
+        for block in [
+            json::Value::Null,
+            json!({ "block": null }),
+            json!({ "block": { "hash": "0x2" } }),
+            json!({ "block": { "timestamp": "1", "data": null } }),
+        ] {
+            assert_eq!(None, compression.encode(&block).unwrap(), "{block}");
+        }
     }
 
     #[test]

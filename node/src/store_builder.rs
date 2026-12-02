@@ -1,7 +1,6 @@
 use std::iter::FromIterator;
 use std::{collections::HashMap, sync::Arc};
 
-use graph::components::store::BLOCK_CACHE_SIZE;
 use graph::prelude::{MetricsRegistry, NodeId, o};
 use graph::slog::warn;
 use graph::url::Url;
@@ -11,9 +10,9 @@ use graph::{
 };
 use graph_store_postgres::{
     BlockStore as DieselBlockStore, ChainHeadUpdateListener as PostgresChainHeadUpdateListener,
-    ChainStoreMetrics, ConnectionPool, ForeignServer, NotificationSender, PRIMARY_SHARD,
-    PoolCoordinator, PoolRole, Shard as ShardName, Store as DieselStore, SubgraphStore,
-    SubscriptionManager,
+    ChainStoreConfig, ChainStoreMetrics, ConnectionPool, ForeignServer, NotificationSender,
+    PRIMARY_SHARD, PoolCoordinator, PoolRole, Shard as ShardName, Store as DieselStore,
+    SubgraphStore, SubscriptionManager,
 };
 
 use crate::config::{Config, Shard};
@@ -24,9 +23,8 @@ pub struct StoreBuilder {
     pools: HashMap<ShardName, ConnectionPool>,
     subscription_manager: Arc<SubscriptionManager>,
     chain_head_update_listener: Arc<PostgresChainHeadUpdateListener>,
-    /// Map network names to the shards where they are/should be stored
-    /// and their cache_size setting
-    chains: HashMap<String, (ShardName, i32)>,
+    /// Map network names to where and how to store their blocks
+    chains: HashMap<String, ChainStoreConfig>,
     pub coord: Arc<PoolCoordinator>,
     registry: Arc<MetricsRegistry>,
 }
@@ -67,7 +65,13 @@ impl StoreBuilder {
         let chains = HashMap::from_iter(config.chains.chains.iter().map(|(name, chain)| {
             let shard = ShardName::new(chain.shard.to_string())
                 .expect("config validation catches invalid names");
-            (name.to_string(), (shard, chain.cache_size))
+            let chain_config = ChainStoreConfig {
+                network: name.to_string(),
+                shard,
+                cache_size: chain.cache_size,
+                compression: chain.block_compression.unwrap_or_default(),
+            };
+            (name.to_string(), chain_config)
         }));
 
         let chain_head_update_listener = Arc::new(PostgresChainHeadUpdateListener::new(
@@ -179,18 +183,17 @@ impl StoreBuilder {
         logger: &Logger,
         pools: HashMap<ShardName, ConnectionPool>,
         subgraph_store: Arc<SubgraphStore>,
-        chains: HashMap<String, (ShardName, i32)>,
+        chains: HashMap<String, ChainStoreConfig>,
         networks: Vec<String>,
         registry: Arc<MetricsRegistry>,
     ) -> Arc<DieselStore> {
         let networks = networks
             .into_iter()
             .map(|name| {
-                let (shard, cache_size) = chains
+                chains
                     .get(&name)
                     .cloned()
-                    .unwrap_or_else(|| (PRIMARY_SHARD.clone(), BLOCK_CACHE_SIZE));
-                (name, shard, cache_size)
+                    .unwrap_or_else(|| ChainStoreConfig::with_defaults(name))
             })
             .collect();
 

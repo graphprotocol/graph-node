@@ -21,7 +21,7 @@ use graph::{internal_error, prelude::CheapClone};
 use graph::{prelude::StoreError, util::timed_cache::TimedCache};
 
 use crate::{
-    AsyncPgConnection, ChainStore, NotificationSender, PRIMARY_SHARD, Shard,
+    AsyncPgConnection, BlockCompression, ChainStore, NotificationSender, PRIMARY_SHARD, Shard,
     chain_head_listener::ChainHeadUpdateSender,
     chain_store::{ChainStoreMetrics, Storage},
     pool::ConnectionPool,
@@ -209,6 +209,27 @@ impl std::ops::Deref for BlockStore {
     }
 }
 
+/// Where and how to store the blocks of a chain
+#[derive(Clone, Debug)]
+pub struct ChainStoreConfig {
+    pub network: String,
+    pub shard: Shard,
+    pub cache_size: BlockNumber,
+    pub compression: BlockCompression,
+}
+
+impl ChainStoreConfig {
+    /// The settings for a chain that the configuration does not mention
+    pub fn with_defaults(network: String) -> Self {
+        ChainStoreConfig {
+            network,
+            shard: PRIMARY_SHARD.clone(),
+            cache_size: BLOCK_CACHE_SIZE,
+            compression: BlockCompression::None,
+        }
+    }
+}
+
 pub struct Inner {
     logger: Logger,
     /// Map chain names to the corresponding store. This map is updated
@@ -218,8 +239,8 @@ pub struct Inner {
     /// previous state in the database.
     stores: RwLock<HashMap<String, Arc<ChainStore>>>,
     /// We keep this information so we can create chain stores during
-    /// startup. The triple is (network, shard, cache_size)
-    shards: Vec<(String, Shard, BlockNumber)>,
+    /// startup
+    chains: Vec<ChainStoreConfig>,
     pools: HashMap<Shard, ConnectionPool>,
     sender: Arc<NotificationSender>,
     mirror: PrimaryMirror,
@@ -241,8 +262,7 @@ impl BlockStore {
     /// a chain uses the pool from `pools` for the given shard.
     pub async fn new(
         logger: Logger,
-        // (network, shard, cache_size)
-        shards: Vec<(String, Shard, BlockNumber)>,
+        chains: Vec<ChainStoreConfig>,
         // shard -> pool
         pools: HashMap<Shard, ConnectionPool>,
         sender: Arc<NotificationSender>,
@@ -275,12 +295,12 @@ impl BlockStore {
             })
             .collect();
         let chain_head_cache = TimedCache::new(CHAIN_HEAD_CACHE_TTL);
-        let chains = shards.clone();
+        let configs = chains.clone();
 
         let inner = Arc::new(Inner {
             logger,
             stores: RwLock::new(HashMap::new()),
-            shards,
+            chains,
             pools,
             sender,
             mirror,
@@ -290,18 +310,18 @@ impl BlockStore {
         let block_store = Self { inner };
 
         // For each configured chain, add a chain store
-        for (chain_name, shard, _cache_size) in chains {
+        for config in configs {
             if let Some(chain) = existing_chains
                 .iter()
-                .find(|chain| chain.name == chain_name)
+                .find(|chain| chain.name == config.network)
             {
-                if chain.shard != shard {
+                if chain.shard != config.shard {
                     warn!(
                         &block_store.logger,
                         "The chain `{0}` is stored in shard `{1}` but is configured for shard `{2}`; ignoring config and using shard `{1}`",
                         chain.name,
                         chain.shard,
-                        shard,
+                        config.shard,
                     );
                 }
                 block_store.add_chain_store(chain, false).await?;
@@ -382,17 +402,16 @@ impl BlockStore {
         );
         let ident = chain.network_identifier()?;
         let logger = self.logger.new(o!("network" => chain.name.clone()));
-        let cache_size = self
-            .shards
+        let ChainStoreConfig {
+            cache_size,
+            compression: block_compression,
+            ..
+        } = self
+            .chains
             .iter()
-            .find_map(|(network, _, chain_size)| {
-                if network == &chain.name {
-                    Some(*chain_size)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(BLOCK_CACHE_SIZE);
+            .find(|config| config.network == chain.name)
+            .cloned()
+            .unwrap_or_else(|| ChainStoreConfig::with_defaults(chain.name.clone()));
         let store = ChainStore::new(
             logger,
             chain.name.clone(),
@@ -402,6 +421,7 @@ impl BlockStore {
             ENV_VARS.store.recent_blocks_cache_capacity,
             self.chain_store_metrics.clone(),
             cache_size,
+            block_compression,
         );
         if create {
             store.create(&ident).await?;
@@ -590,17 +610,12 @@ impl BlockStore {
         }
 
         let mut conn = self.mirror.primary().get().await?;
-        let shard = self
-            .shards
+        let shard = &self
+            .chains
             .iter()
-            .find_map(|(chain_id, shard, _cache_size)| {
-                if chain_id.as_str().eq(network) {
-                    Some(shard)
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| anyhow!("unable to find shard for network {}", network))?;
+            .find(|config| config.network == network)
+            .ok_or_else(|| anyhow!("unable to find shard for network {}", network))?
+            .shard;
         let chain = primary::add_chain(&mut conn, network, shard, ident).await?;
         self.add_chain_store(&chain, true)
             .await

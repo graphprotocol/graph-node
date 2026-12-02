@@ -19,7 +19,7 @@ use graph::{
 };
 use graph_chain_ethereum as ethereum;
 use graph_chain_ethereum::{Compression, NodeCapabilities};
-use graph_store_postgres::{DeploymentPlacer, PRIMARY_SHARD, Shard as ShardName};
+use graph_store_postgres::{BlockCompression, DeploymentPlacer, PRIMARY_SHARD, Shard as ShardName};
 
 use graph::http::{HeaderMap, Uri};
 use serde::Serialize;
@@ -519,6 +519,9 @@ pub struct ChainSection {
     /// the block cache
     #[serde(default = "default_cache_size")]
     pub cache_size: i32,
+    /// The default for chains that don't set this explicitly.
+    #[serde(default)]
+    pub block_compression: BlockCompression,
 }
 
 impl ChainSection {
@@ -535,12 +538,15 @@ impl ChainSection {
             ));
         }
 
-        // Apply section-level cache_size as default for chains that
-        // don't set their own.
+        // Apply section-level cache_size and block_compression as default
+        // for chains that don't set their own.
         for chain in self.chains.values_mut() {
             if chain.cache_size == 0 {
                 chain.cache_size = self.cache_size;
             }
+            chain
+                .block_compression
+                .get_or_insert(self.block_compression);
         }
 
         for (name, chain) in self.chains.iter_mut() {
@@ -571,6 +577,7 @@ impl ChainSection {
             chains,
             // When running without a config file, we do not prune the block cache
             cache_size: BLOCK_NUMBER_MAX,
+            block_compression: BlockCompression::None,
         })
     }
 
@@ -649,6 +656,7 @@ impl ChainSection {
                     protocol: BlockchainKind::Ethereum,
                     providers: vec![],
                     cache_size: 0,
+                    block_compression: None,
                     settings: ChainSettings::default(),
                 });
                 entry.providers.push(provider);
@@ -776,6 +784,9 @@ pub struct Chain {
     /// older than this are treated as if they have no data.
     #[serde(default)]
     pub cache_size: i32,
+    /// How to compress blocks that are added to the block cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_compression: Option<BlockCompression>,
     /// Per-chain settings (flat fields). Absent fields fall back to ENV_VAR defaults.
     #[serde(flatten)]
     pub settings: ChainSettings,
@@ -1579,6 +1590,7 @@ mod tests {
                 protocol: BlockchainKind::Ethereum,
                 providers: vec![],
                 cache_size: 0,
+                block_compression: None,
                 settings: ChainSettings::default(),
             },
             actual
@@ -1602,6 +1614,7 @@ mod tests {
                 protocol: BlockchainKind::Near,
                 providers: vec![],
                 cache_size: 0,
+                block_compression: None,
                 settings: ChainSettings::default(),
             },
             actual
@@ -1631,6 +1644,64 @@ mod tests {
         assert_eq!(section.chains["mainnet"].cache_size, 1000);
         // sepolia keeps its explicit value
         assert_eq!(section.chains["sepolia"].cache_size, 2000);
+    }
+
+    #[test]
+    fn chain_inherits_block_compression_from_section() {
+        fn section(default: &str) -> ChainSection {
+            let mut section = toml::from_str::<ChainSection>(&format!(
+                r#"
+            ingestor = "block_ingestor_node"
+            {default}
+            [mainnet]
+            shard = "primary"
+            provider = []
+            [sepolia]
+            shard = "primary"
+            provider = []
+            block_compression = "none"
+            [base]
+            shard = "primary"
+            provider = []
+            block_compression = "zstd:3"
+            "#
+            ))
+            .unwrap();
+            section.validate().unwrap();
+            section
+        }
+
+        let compression = |section: &ChainSection, chain: &str| {
+            section.chains[chain].block_compression.unwrap().to_string()
+        };
+
+        let sect = section("");
+        assert_eq!("none", compression(&sect, "mainnet"));
+        assert_eq!("none", compression(&sect, "sepolia"));
+        assert_eq!("zstd:3", compression(&sect, "base"));
+
+        let sect = section(r#"block_compression = "zstd:1""#);
+        assert_eq!("zstd:1", compression(&sect, "mainnet"));
+        assert_eq!("none", compression(&sect, "sepolia"));
+        assert_eq!("zstd:3", compression(&sect, "base"));
+
+        // The setting looks the same when the configuration is printed
+        let json = graph::prelude::serde_json::to_value(&sect.chains["base"]).unwrap();
+        assert_eq!("zstd:3", json["block_compression"]);
+    }
+
+    #[test]
+    fn chain_rejects_invalid_block_compression() {
+        let err = toml::from_str::<Chain>(
+            r#"
+            shard = "primary"
+            provider = []
+            block_compression = "zstd:99"
+        "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid block compression"), "got: {err}");
     }
 
     #[test]

@@ -85,6 +85,7 @@ pub struct ChainHeadUpdateListener {
 
 /// Sender for messages that the `ChainHeadUpdateListener` on other nodes
 /// will receive. The sender is specific to a particular chain.
+#[derive(Clone)]
 pub(crate) struct ChainHeadUpdateSender {
     pool: ConnectionPool,
     chain_name: String,
