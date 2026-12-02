@@ -11,7 +11,7 @@ use graph::parking_lot::RwLock;
 use graph::prelude::MetricsRegistry;
 use graph::prelude::alloy::primitives::B256;
 use graph::prometheus::{CounterVec, GaugeVec};
-use graph::slog::{Logger, info, o};
+use graph::slog::{Logger, error, info, o, warn};
 use graph::stable_hash::crypto_stable_hash;
 use graph::util::herd_cache::HerdCache;
 
@@ -156,7 +156,6 @@ mod data {
         BlockNumber, BlockPtr, CachedEthereumCall, Error, Logger, StoreError, error, info,
         serde_json as json,
     };
-    use serde::de::DeserializeOwned;
 
     use std::collections::HashMap;
     use std::convert::TryFrom;
@@ -413,23 +412,37 @@ mod data {
         uncompress(logger, number, hash, data_zstd)
     }
 
-    fn uncompress<T: DeserializeOwned>(
+    fn uncompress(
         logger: &Logger,
         number: i64,
         hash: &[u8],
         data_zstd: Option<Vec<u8>>,
-    ) -> Option<T> {
-        let data = match data_zstd {
+    ) -> Option<json::Value> {
+        let text = uncompress_bytes(logger, number, hash, data_zstd)?;
+        json::from_slice(&text)
+            .map_err(|e| unreadable(logger, number, hash, e.into()))
+            .ok()
+    }
+
+    /// Uncompress `data_zstd`, or log and return `None` if the block is damaged
+    fn uncompress_bytes(
+        logger: &Logger,
+        number: i64,
+        hash: &[u8],
+        data_zstd: Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let text = match data_zstd {
             Some(bytes) => zstd::decompress(&bytes),
             None => Err(Error::msg("there is no compressed data")),
         };
-        data.map_err(|e| {
-            error!(logger, "Failed to read compressed block; treating it as not cached";
-                   "block_number" => number,
-                   "block_hash" => graph::prelude::hex::encode(hash),
-                   "error" => e.to_string());
-        })
-        .ok()
+        text.map_err(|e| unreadable(logger, number, hash, e)).ok()
+    }
+
+    fn unreadable(logger: &Logger, number: i64, hash: &[u8], e: Error) {
+        error!(logger, "Failed to read compressed block; treating it as not cached";
+               "block_number" => number,
+               "block_hash" => graph::prelude::hex::encode(hash),
+               "error" => e.to_string());
     }
 
     /// Return what is in the 'block' field of `data` if that field exists,
@@ -497,24 +510,31 @@ mod data {
         })
     }
 
-    /// Read the receipts of a compressed block. Receipts that can't be read
-    /// are treated like a block without receipts
+    /// Read the receipts of a compressed block, or return `None` if the block
+    /// is damaged. Receipts that can't be parsed are treated like a block
+    /// without receipts
     pub(super) fn compressed_receipts(
         logger: &Logger,
         number: i64,
         hash: &B256,
         data_zstd: Option<Vec<u8>>,
-    ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
-        let Some(BlockReceipts {
-            transaction_receipts,
-        }) = uncompress(logger, number, hash.as_slice(), data_zstd)
-        else {
-            return Ok(Vec::new());
+    ) -> Option<anyhow::Result<Vec<LightTransactionReceipt>>> {
+        let text = uncompress_bytes(logger, number, hash.as_slice(), data_zstd)?;
+        let receipts = match json::from_slice::<BlockReceipts>(&text) {
+            Ok(BlockReceipts {
+                transaction_receipts,
+            }) => transaction_receipts,
+            Err(e) => {
+                unreadable(logger, number, hash.as_slice(), e.into());
+                return Some(Ok(Vec::new()));
+            }
         };
-        transaction_receipts
-            .into_iter()
-            .map(LightTransactionReceipt::try_from)
-            .collect()
+        Some(
+            receipts
+                .into_iter()
+                .map(LightTransactionReceipt::try_from)
+                .collect(),
+        )
     }
 
     #[derive(Clone, Debug)]
@@ -1689,6 +1709,40 @@ mod data {
             }
         }
 
+        /// Delete the blocks with any of the given numbers, except the genesis block
+        pub(super) async fn delete_blocks_by_number(
+            &self,
+            conn: &mut AsyncPgConnection,
+            chain: &str,
+            numbers: &[BlockNumber],
+        ) -> Result<usize, Error> {
+            let numbers: Vec<i64> = numbers.iter().map(|number| *number as i64).collect();
+            match self {
+                Storage::Shared => {
+                    use public::ethereum_blocks as b;
+
+                    diesel::delete(b::table)
+                        .filter(b::network_name.eq(chain))
+                        .filter(b::number.eq_any(numbers))
+                        .filter(b::number.gt(0)) // keep genesis
+                        .execute(conn)
+                        .await
+                        .map_err(Error::from)
+                }
+                Storage::Private(Schema { blocks, .. }) => {
+                    let query = format!(
+                        "delete from {} where number = any($1) and number > 0",
+                        blocks.qname
+                    );
+                    sql_query(query)
+                        .bind::<Array<BigInt>, _>(numbers)
+                        .execute(conn)
+                        .await
+                        .map_err(Error::from)
+                }
+            }
+        }
+
         pub(super) async fn get_call_and_access(
             &self,
             conn: &mut AsyncPgConnection,
@@ -2854,6 +2908,33 @@ impl ChainStore {
             .await
     }
 
+    /// Delete every block with the number of a block whose compressed data can't
+    /// be read, so they are fetched again. Deleting only the damaged block could
+    /// leave a block from a fork as the only one with that number
+    async fn delete_damaged_blocks(&self, numbers: impl IntoIterator<Item = BlockNumber>) {
+        let mut numbers: Vec<_> = numbers.into_iter().collect();
+        if numbers.is_empty() {
+            return;
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        warn!(self.logger, "Deleting blocks with damaged compressed data so they are fetched again";
+              "block_numbers" => format!("{numbers:?}"));
+        let deleted = match self.pool.get_permitted().await {
+            Ok(mut conn) => {
+                self.storage
+                    .delete_blocks_by_number(&mut conn, &self.chain, &numbers)
+                    .await
+            }
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = deleted {
+            error!(self.logger, "Failed to delete blocks with damaged compressed data";
+                   "block_numbers" => format!("{numbers:?}"),
+                   "error" => e.to_string());
+        }
+    }
+
     /// Return `true` if a block is in the cache but its data is damaged
     pub async fn is_damaged_block(&self, hash: &B256) -> Result<bool, StoreError> {
         let mut conn = self.pool.get_permitted().await?;
@@ -2891,7 +2972,9 @@ impl ChainStore {
             let mut conn = self.pool.get_permitted().await?;
             self.storage.blocks(&mut conn, &self.chain, &hashes).await?
         };
-        let (blocks, _) = data::decode_blocks(&self.logger, stored);
+        let (blocks, damaged) = data::decode_blocks(&self.logger, stored);
+        self.delete_damaged_blocks(damaged.iter().map(|ptr| ptr.number))
+            .await;
         Ok(blocks
             .into_iter()
             .filter(|b| b.ptr.block_number() >= cutoff)
@@ -2910,6 +2993,8 @@ impl ChainStore {
                 .await?
         };
         let (blocks, damaged) = data::decode_blocks(&self.logger, stored);
+        self.delete_damaged_blocks(damaged.iter().map(|ptr| ptr.number))
+            .await;
 
         // Callers rely on seeing every block with a given number; if we can
         // not read one of them, do not return any block with that number
@@ -3343,9 +3428,16 @@ impl ChainStoreTrait for ChainStore {
                         .await
                         .map_err(StoreError::from)?
                 };
-                let json_result = stored.and_then(|(data, ptr)| {
-                    data::ancestor_data(&this.logger, &ptr, data).map(|data| (data, ptr))
-                });
+                let json_result = match stored {
+                    Some((data, ptr)) => match data::ancestor_data(&this.logger, &ptr, data) {
+                        Some(data) => Some((data, ptr)),
+                        None => {
+                            this.delete_damaged_blocks([ptr.number]).await;
+                            None
+                        }
+                    },
+                    None => None,
+                };
 
                 // Insert into cache and reuse the typed block
                 match json_result {
@@ -3653,8 +3745,13 @@ impl ChainStoreTrait for ChainStore {
                 .map_err(StoreError::from);
         };
         drop(conn);
-        data::compressed_receipts(&self.logger, number, block_hash, data_zstd)
-            .map_err(StoreError::from)
+        match data::compressed_receipts(&self.logger, number, block_hash, data_zstd) {
+            Some(receipts) => receipts.map_err(StoreError::from),
+            None => {
+                self.delete_damaged_blocks([number as BlockNumber]).await;
+                Ok(Vec::new())
+            }
+        }
     }
 
     async fn chain_identifier(&self) -> Result<ChainIdentifier, Error> {

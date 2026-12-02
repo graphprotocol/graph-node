@@ -725,6 +725,25 @@ async fn execute(store: &DieselChainStore, sql: String) {
     diesel::sql_query(sql).execute(&mut conn).await.unwrap();
 }
 
+/// Count the blocks with the given number in the database
+async fn count_blocks(store: &DieselChainStore, namespace: &str, number: i32) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        count: i64,
+    }
+
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    diesel::sql_query(format!(
+        "select count(*) as count from {namespace}.blocks where number = $1"
+    ))
+    .bind::<diesel::sql_types::BigInt, _>(number as i64)
+    .get_result::<Count>(&mut conn)
+    .await
+    .unwrap()
+    .count
+}
+
 /// Write a block directly to the database with `zstd` as the compressed data
 async fn insert_compressed_block(
     store: &DieselChainStore,
@@ -830,24 +849,8 @@ fn read_damaged_compressed_block() {
         let block = &*BLOCK_THREE_TIMESTAMP;
         let mut bytes = zstd(block);
         bytes.pop();
-        insert_compressed_block(&store, &nsp, block, bytes).await;
-
-        // One damaged block must not keep us from reading other blocks
-        let hashes = vec![block.block_hash(), BLOCK_FOUR.block_hash()];
+        insert_compressed_block(&store, &nsp, block, bytes.clone()).await;
         insert_compressed_block(&store, &nsp, &BLOCK_FOUR, zstd(&BLOCK_FOUR)).await;
-        let blocks = store.cheap_clone().blocks(hashes).await.unwrap();
-        let blocks: Vec<_> = blocks
-            .iter()
-            .map(|block| format!("{:x}", block.light_block().hash()))
-            .collect();
-        assert_eq!(vec![BLOCK_FOUR.hash.clone()], blocks);
-
-        let ancestor = store
-            .cheap_clone()
-            .ancestor_block(block.block_ptr(), 0, None)
-            .await
-            .unwrap();
-        assert!(ancestor.is_none());
 
         for (block, damaged) in [
             (block, true),
@@ -861,6 +864,26 @@ fn read_damaged_compressed_block() {
                 .unwrap();
             assert_eq!(damaged, act, "block {}", block.number);
         }
+
+        // One damaged block must not keep us from reading other blocks, and
+        // reading it deletes it so that it is fetched again
+        let hashes = vec![block.block_hash(), BLOCK_FOUR.block_hash()];
+        let blocks = store.cheap_clone().blocks(hashes).await.unwrap();
+        let blocks: Vec<_> = blocks
+            .iter()
+            .map(|block| format!("{:x}", block.light_block().hash()))
+            .collect();
+        assert_eq!(vec![BLOCK_FOUR.hash.clone()], blocks);
+        assert_eq!(0, count_blocks(&store, &nsp, 3).await);
+
+        insert_compressed_block(&store, &nsp, block, bytes).await;
+        let ancestor = store
+            .cheap_clone()
+            .ancestor_block(block.block_ptr(), 0, None)
+            .await
+            .unwrap();
+        assert!(ancestor.is_none());
+        assert_eq!(0, count_blocks(&store, &nsp, 3).await);
 
         // A block without any compressed data is damaged, too
         execute(
@@ -896,6 +919,10 @@ fn damaged_compressed_block_hides_its_number() {
                 .unwrap();
             assert!(!ptrs.contains_key(&3), "got {ptrs:?}");
         }
+
+        // Reading the damaged block deletes every block with its number, so a
+        // block from a fork can't become the only block with that number
+        assert_eq!(0, count_blocks(&store, &nsp, 3).await);
     })
 }
 
@@ -998,10 +1025,11 @@ fn receipts_of_compressed_block() {
         insert_compressed_block(&store, &nsp, block, zstd).await;
         assert_eq!(uncompressed, read_receipts().await);
 
-        // Receipts that can't be read are the same as no receipts
+        // Receipts that can't be parsed are the same as no receipts, and a
+        // damaged block is deleted so that it is fetched again
         data["transaction_receipts"] = serde_json::json!([{ "transactionIndex": "0x1" }]);
         let without_hash = zstd::bulk::compress(data.to_string().as_bytes(), 1).unwrap();
-        for bytes in [without_hash, b"damaged".to_vec()] {
+        for (bytes, kept) in [(without_hash, 1), (b"damaged".to_vec(), 0)] {
             let hex = graph::prelude::hex::encode(bytes);
             execute(
                 &store,
@@ -1009,6 +1037,7 @@ fn receipts_of_compressed_block() {
             )
             .await;
             assert!(read_receipts().await.is_empty());
+            assert_eq!(kept, count_blocks(&store, &nsp, 3).await);
         }
     })
 }

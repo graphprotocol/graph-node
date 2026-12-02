@@ -4,9 +4,9 @@
 
 use graph::anyhow::{anyhow, ensure};
 use graph::prelude::{Error, serde_json as json};
-use serde::de::DeserializeOwned;
 
-/// The key that distinguishes a placeholder from the JSON for a block
+/// The key that distinguishes a placeholder from the JSON for a block. Readers
+/// delete blocks they can't uncompress, so a new format needs a new key
 const PLACEHOLDER_KEY: &str = "__zstd";
 
 /// The largest uncompressed block we are willing to read, so that corrupted
@@ -20,9 +20,9 @@ pub(crate) fn is_placeholder(data: &json::Value) -> bool {
     data.get(PLACEHOLDER_KEY).is_some()
 }
 
-/// Read what `T` needs from the contents of `data_zstd`, which is the JSON that
-/// would otherwise have been stored in `data`
-pub(crate) fn decompress<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+/// Uncompress the contents of `data_zstd`, which is the JSON that would
+/// otherwise have been stored in `data`
+pub(crate) fn decompress(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let size = zstd::zstd_safe::get_frame_content_size(bytes)
         .map_err(|_| anyhow!("not a zstd frame"))?
         .ok_or_else(|| anyhow!("zstd frame does not contain the uncompressed size"))?;
@@ -30,8 +30,7 @@ pub(crate) fn decompress<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> 
         size <= MAX_BLOCK_SIZE,
         "uncompressed size {size} is bigger than the maximum of {MAX_BLOCK_SIZE}"
     );
-    let text = zstd::bulk::decompress(bytes, size as usize)?;
-    Ok(json::from_slice(&text)?)
+    Ok(zstd::bulk::decompress(bytes, size as usize)?)
 }
 
 #[cfg(test)]
@@ -41,7 +40,7 @@ mod tests {
     use graph::prelude::serde_json::json;
 
     fn decompress(bytes: &[u8]) -> Result<json::Value, Error> {
-        super::decompress(bytes)
+        Ok(json::from_slice(&super::decompress(bytes)?)?)
     }
 
     fn compress(value: &json::Value) -> Vec<u8> {
