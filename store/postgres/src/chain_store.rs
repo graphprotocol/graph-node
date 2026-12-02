@@ -20,7 +20,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::{TryFrom, TryInto},
     iter::FromIterator,
     sync::Arc,
@@ -158,7 +158,7 @@ mod data {
     };
     use serde::de::DeserializeOwned;
 
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::convert::TryFrom;
     use std::fmt;
     use std::iter::FromIterator;
@@ -245,7 +245,27 @@ mod data {
     type DynColumn<ST> = diesel_dynamic_schema::Column<DynTable, &'static str, ST>;
 
     /// The `data` and `data_zstd` columns for a block
-    type BlockData = (json::Value, Option<Vec<u8>>);
+    pub(super) type BlockData = (json::Value, Option<Vec<u8>>);
+
+    /// A block as it is stored. Uncompressing it can take a while, and callers
+    /// should therefore do that after releasing the database connection
+    pub(super) struct StoredBlock {
+        hash: BlockHash,
+        number: i64,
+        parent_hash: BlockHash,
+        data: BlockData,
+    }
+
+    fn stored_blocks(rows: Vec<(BlockHash, i64, BlockHash, BlockData)>) -> Vec<StoredBlock> {
+        rows.into_iter()
+            .map(|(hash, number, parent_hash, data)| StoredBlock {
+                hash,
+                number,
+                parent_hash,
+                data,
+            })
+            .collect()
+    }
 
     /// Whether a blocks table has a `data_zstd` column. Only tables that hold
     /// compressed blocks need it
@@ -424,21 +444,77 @@ mod data {
         }
     }
 
-    /// Make a `JsonBlock` from a row where `data` does not have receipts
-    fn json_block(
+    /// Uncompress blocks whose `data` does not have receipts where necessary.
+    /// Return the blocks, and the pointers to the blocks that are damaged
+    pub(super) fn decode_blocks(
         logger: &Logger,
-        (hash, number, parent_hash, (data, data_zstd)): (BlockHash, i64, BlockHash, BlockData),
-    ) -> Option<JsonBlock> {
-        let data = if zstd::is_placeholder(&data) {
-            without_receipts(uncompress(logger, number, hash.as_slice(), data_zstd)?)
-        } else {
-            data
+        blocks: Vec<StoredBlock>,
+    ) -> (Vec<JsonBlock>, Vec<BlockPtr>) {
+        let mut decoded = Vec::with_capacity(blocks.len());
+        let mut damaged = Vec::new();
+        for block in blocks {
+            let StoredBlock {
+                hash,
+                number,
+                parent_hash,
+                data: (data, data_zstd),
+            } = block;
+            let data = if zstd::is_placeholder(&data) {
+                match uncompress(logger, number, hash.as_slice(), data_zstd) {
+                    Some(data) => without_receipts(data),
+                    None => {
+                        damaged.push(BlockPtr::new(hash, number as i32));
+                        continue;
+                    }
+                }
+            } else {
+                data
+            };
+            decoded.push(JsonBlock::new(
+                BlockPtr::new(hash, number as i32),
+                parent_hash,
+                Some(data),
+            ));
+        }
+        (decoded, damaged)
+    }
+
+    /// Return the JSON for a block that `ancestor_block` found, uncompressing
+    /// it if necessary, or `None` if it is damaged
+    pub(super) fn ancestor_data(
+        logger: &Logger,
+        ptr: &BlockPtr,
+        data: BlockData,
+    ) -> Option<json::Value> {
+        let data = block_data(logger, ptr.number as i64, ptr.hash.as_slice(), data)?;
+
+        // Some entries have a toplevel 'block' field and others contain what
+        // would be in it; return a value with a 'block' field either way
+        // (see also 7736e440-4c6b-11ec-8c4d-b42e99f52061)
+        Some(match data.get("block") {
+            Some(_) => data,
+            None => json::json!({ "block": data, "transaction_receipts": [] }),
+        })
+    }
+
+    /// Read the receipts of a compressed block. Receipts that can't be read
+    /// are treated like a block without receipts
+    pub(super) fn compressed_receipts(
+        logger: &Logger,
+        number: i64,
+        hash: &B256,
+        data_zstd: Option<Vec<u8>>,
+    ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
+        let Some(BlockReceipts {
+            transaction_receipts,
+        }) = uncompress(logger, number, hash.as_slice(), data_zstd)
+        else {
+            return Ok(Vec::new());
         };
-        Some(JsonBlock::new(
-            BlockPtr::new(hash, number as i32),
-            parent_hash,
-            Some(data),
-        ))
+        transaction_receipts
+            .into_iter()
+            .map(LightTransactionReceipt::try_from)
+            .collect()
     }
 
     #[derive(Clone, Debug)]
@@ -809,11 +885,10 @@ mod data {
 
         pub(super) async fn block_ptrs_by_numbers(
             &self,
-            logger: &Logger,
             conn: &mut AsyncPgConnection,
             chain: &str,
             numbers: &[BlockNumber],
-        ) -> Result<Vec<JsonBlock>, StoreError> {
+        ) -> Result<Vec<StoredBlock>, StoreError> {
             let numbers = Vec::from_iter(numbers.iter().map(|&n| n as i64));
             let x = match self {
                 Storage::Shared => {
@@ -856,31 +931,15 @@ mod data {
                     }
                 },
             };
-
-            // Callers rely on seeing every block with a given number; if we can
-            // not read one of them, do not return any block with that number
-            let mut blocks = Vec::new();
-            let mut unreadable = HashSet::new();
-            for row in x {
-                let number = row.1 as BlockNumber;
-                match json_block(logger, row) {
-                    Some(block) => blocks.push(block),
-                    None => {
-                        unreadable.insert(number);
-                    }
-                }
-            }
-            blocks.retain(|block| !unreadable.contains(&block.ptr.number));
-            Ok(blocks)
+            Ok(stored_blocks(x))
         }
 
         pub(super) async fn blocks(
             &self,
-            logger: &Logger,
             conn: &mut AsyncPgConnection,
             chain: &str,
             hashes: &[BlockHash],
-        ) -> Result<Vec<JsonBlock>, StoreError> {
+        ) -> Result<Vec<StoredBlock>, StoreError> {
             // We need to deal with chain stores where some entries have a
             // toplevel 'block' field and others directly contain what would
             // be in the 'block' field. Make sure we return the contents of
@@ -935,9 +994,7 @@ mod data {
                     }
                 }
             };
-            Ok(x.into_iter()
-                .filter_map(|row| json_block(logger, row))
-                .collect())
+            Ok(stored_blocks(x))
         }
 
         /// Return the parent block pointer for the block with the given hash.
@@ -1366,12 +1423,11 @@ mod data {
         /// matches the `root`.
         pub(super) async fn ancestor_block(
             &self,
-            logger: &Logger,
             conn: &mut AsyncPgConnection,
             block_ptr: BlockPtr,
             offset: BlockNumber,
             root: Option<BlockHash>,
-        ) -> Result<Option<(json::Value, BlockPtr)>, Error> {
+        ) -> Result<Option<(BlockData, BlockPtr)>, Error> {
             let short_circuit_predicate = match root {
                 Some(_) => "and b.parent_hash <> $3",
                 None => "",
@@ -1410,11 +1466,14 @@ mod data {
                     match block {
                         None => None,
                         Some(block) => Some((
-                            b::table
-                                .filter(b::hash.eq(&block.hash))
-                                .select(b::data)
-                                .first::<json::Value>(conn)
-                                .await?,
+                            (
+                                b::table
+                                    .filter(b::hash.eq(&block.hash))
+                                    .select(b::data)
+                                    .first::<json::Value>(conn)
+                                    .await?,
+                                None,
+                            ),
                             BlockPtr::new(
                                 BlockHash::from_str(&block.hash)?,
                                 i32::try_from(block.number).unwrap(),
@@ -1466,31 +1525,10 @@ mod data {
                                     break data;
                                 }
                             };
-                            block_data(logger, block.number, &block.hash, data)
-                                .map(|data| (data, BlockPtr::from((block.hash, block.number))))
+                            Some((data, BlockPtr::from((block.hash, block.number))))
                         }
                     }
                 }
-            };
-
-            // We need to deal with chain stores where some entries have a
-            // toplevel 'blocks' field and others directly contain what
-            // would be in the 'blocks' field. Make sure the value we return
-            // has a 'block' entry
-            //
-            // see also 7736e440-4c6b-11ec-8c4d-b42e99f52061
-            let data_and_ptr = {
-                use graph::prelude::serde_json::json;
-
-                data_and_ptr.map(|(data, ptr)| {
-                    (
-                        match data.get("block") {
-                            Some(_) => data,
-                            None => json!({ "block": data, "transaction_receipts": [] }),
-                        },
-                        ptr,
-                    )
-                })
             };
             Ok(data_and_ptr)
         }
@@ -2210,26 +2248,27 @@ mod data {
             }))
         }
 
-        /// Queries the database for all the transaction receipts in a given block.
+        /// Return the number and data of a block if the block is compressed
+        pub(super) async fn compressed_block(
+            &self,
+            conn: &mut AsyncPgConnection,
+            hash: &B256,
+        ) -> Result<Option<(i64, BlockData)>, StoreError> {
+            match self {
+                Storage::Shared => Ok(None),
+                Storage::Private(Schema { blocks, .. }) => {
+                    blocks.compressed_block(conn, hash).await
+                }
+            }
+        }
+
+        /// Queries the database for all the transaction receipts in a given
+        /// block that is not compressed
         pub(crate) async fn find_transaction_receipts_in_block(
             &self,
-            logger: &Logger,
             conn: &mut AsyncPgConnection,
             block_hash: B256,
         ) -> anyhow::Result<Vec<LightTransactionReceipt>> {
-            if let Storage::Private(Schema { blocks, .. }) = self
-                && let Some((number, (_, data_zstd))) =
-                    blocks.compressed_block(conn, &block_hash).await?
-                && let Some(BlockReceipts {
-                    transaction_receipts,
-                }) = uncompress(logger, number, block_hash.as_slice(), data_zstd)
-            {
-                return transaction_receipts
-                    .into_iter()
-                    .map(LightTransactionReceipt::try_from)
-                    .collect();
-            }
-
             let query = sql_query(format!(
                 "
 select
@@ -2848,12 +2887,12 @@ impl ChainStore {
         hashes: Vec<BlockHash>,
     ) -> Result<Vec<JsonBlock>, StoreError> {
         let cutoff = self.cache_cutoff().await;
-        let mut conn = self.pool.get_permitted().await?;
-        let values = self
-            .storage
-            .blocks(&self.logger, &mut conn, &self.chain, &hashes)
-            .await?;
-        Ok(values
+        let stored = {
+            let mut conn = self.pool.get_permitted().await?;
+            self.storage.blocks(&mut conn, &self.chain, &hashes).await?
+        };
+        let (blocks, _) = data::decode_blocks(&self.logger, stored);
+        Ok(blocks
             .into_iter()
             .filter(|b| b.ptr.block_number() >= cutoff)
             .collect())
@@ -2864,17 +2903,22 @@ impl ChainStore {
         numbers: Vec<BlockNumber>,
     ) -> Result<BTreeMap<BlockNumber, Vec<JsonBlock>>, StoreError> {
         let cutoff = self.cache_cutoff().await;
-        let mut conn = self.pool.get_permitted().await?;
-        let values = self
-            .storage
-            .block_ptrs_by_numbers(&self.logger, &mut conn, &self.chain, &numbers)
-            .await?;
+        let stored = {
+            let mut conn = self.pool.get_permitted().await?;
+            self.storage
+                .block_ptrs_by_numbers(&mut conn, &self.chain, &numbers)
+                .await?
+        };
+        let (blocks, damaged) = data::decode_blocks(&self.logger, stored);
 
+        // Callers rely on seeing every block with a given number; if we can
+        // not read one of them, do not return any block with that number
+        let unreadable: HashSet<_> = damaged.iter().map(|ptr| ptr.number).collect();
         let mut block_map = BTreeMap::new();
 
-        for block in values
+        for block in blocks
             .into_iter()
-            .filter(|b| b.ptr.block_number() >= cutoff)
+            .filter(|b| b.ptr.block_number() >= cutoff && !unreadable.contains(&b.ptr.number))
         {
             let block_number = block.ptr.block_number();
             block_map
@@ -3292,12 +3336,16 @@ impl ChainStoreTrait for ChainStore {
                 }
 
                 // Cache miss, query the database
-                let mut conn = this.pool.get_permitted().await?;
-                let json_result = this
-                    .storage
-                    .ancestor_block(&this.logger, &mut conn, block_ptr_clone, offset, root_clone)
-                    .await
-                    .map_err(StoreError::from)?;
+                let stored = {
+                    let mut conn = this.pool.get_permitted().await?;
+                    this.storage
+                        .ancestor_block(&mut conn, block_ptr_clone, offset, root_clone)
+                        .await
+                        .map_err(StoreError::from)?
+                };
+                let json_result = stored.and_then(|(data, ptr)| {
+                    data::ancestor_data(&this.logger, &ptr, data).map(|data| (data, ptr))
+                });
 
                 // Insert into cache and reuse the typed block
                 match json_result {
@@ -3595,9 +3643,17 @@ impl ChainStoreTrait for ChainStore {
         block_hash: &B256,
     ) -> Result<Vec<LightTransactionReceipt>, StoreError> {
         let mut conn = self.pool.get_permitted().await?;
-        self.storage
-            .find_transaction_receipts_in_block(&self.logger, &mut conn, *block_hash)
-            .await
+        let Some((number, (_, data_zstd))) =
+            self.storage.compressed_block(&mut conn, block_hash).await?
+        else {
+            return self
+                .storage
+                .find_transaction_receipts_in_block(&mut conn, *block_hash)
+                .await
+                .map_err(StoreError::from);
+        };
+        drop(conn);
+        data::compressed_receipts(&self.logger, number, block_hash, data_zstd)
             .map_err(StoreError::from)
     }
 
