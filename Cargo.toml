@@ -123,6 +123,7 @@ parquet = { version = "=59.3.3" }
 futures = "0.3.31"
 indoc = "2.0.7"
 parking_lot = "0.12.4"
+zstd = "0.13.3"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

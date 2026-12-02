@@ -10,6 +10,7 @@ extern crate diesel_migrations;
 extern crate diesel_derive_enum;
 
 mod advisory_lock;
+mod block_compression;
 mod block_range;
 mod block_store;
 mod catalog;

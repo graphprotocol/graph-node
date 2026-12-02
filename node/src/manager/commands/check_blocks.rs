@@ -113,6 +113,11 @@ async fn run(
     ethereum_adapter: &EthereumAdapter,
     logger: &Logger,
 ) -> anyhow::Result<()> {
+    // Reading a damaged block deletes it, so check for damage first
+    if chain_store.is_damaged_block(block_hash).await? {
+        eprintln!("block {block_hash} in the store is damaged");
+        return steps::delete_block(block_hash, &chain_store).await;
+    }
     let cached_block =
         steps::fetch_single_cached_block(*block_hash, chain_store.cheap_clone()).await?;
     let provider_block =

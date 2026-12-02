@@ -24,6 +24,7 @@ tokio = { workspace = true }
 hex = "0.4.3"
 pretty_assertions = "1.4.1"
 serde_json = { workspace = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true
