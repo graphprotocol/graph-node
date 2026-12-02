@@ -267,15 +267,40 @@ mod data {
             .collect()
     }
 
+    /// What we know about the `data_zstd` column of a blocks table. `checked`
+    /// is when we last looked for the column because we want to use it, and
+    /// `attempted` when we last tried to add it and how long to wait after that
+    #[derive(Clone, Copy, Debug)]
+    enum ColumnState {
+        /// We have not asked the database yet
+        Unknown { checked: Option<Instant> },
+        Missing {
+            checked: Option<Instant>,
+            attempted: Option<(Instant, Duration)>,
+        },
+        /// The column exists, and nothing removes it
+        Exists,
+    }
+
+    impl Default for ColumnState {
+        fn default() -> Self {
+            ColumnState::Unknown { checked: None }
+        }
+    }
+
+    /// Whether we can store compressed blocks
+    pub(super) enum CanCompress {
+        Yes,
+        No,
+        /// Ask the database, and add the column if it is missing
+        Check,
+    }
+
     /// Whether a blocks table has a `data_zstd` column. Only tables that hold
     /// compressed blocks need it
     #[derive(Clone, Debug, Default)]
     struct ZstdColumn {
-        exists: Arc<RwLock<Option<bool>>>,
-        /// When we last looked for the column because we want to use it
-        last_check: Arc<RwLock<Option<Instant>>>,
-        /// When we last tried to add the column and how long to wait after that
-        last_attempt: Arc<RwLock<Option<(Instant, Duration)>>>,
+        state: Arc<RwLock<ColumnState>>,
     }
 
     impl ZstdColumn {
@@ -295,27 +320,35 @@ mod data {
         const MIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
         const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-        /// Return `true` if enough time has passed since the last check for the
-        /// column, and note that another check is being made
-        fn start_check(&self) -> bool {
-            let mut last_check = self.last_check.write();
-            let start = last_check.is_none_or(|last| last.elapsed() >= Self::CHECK_INTERVAL);
-            if start {
-                *last_check = Some(Instant::now());
+        /// Return whether we can store compressed blocks without asking the
+        /// database, and note when we decide to ask it again
+        fn can_compress(&self) -> CanCompress {
+            let mut state = self.state.write();
+            let checked = match &mut *state {
+                ColumnState::Exists => return CanCompress::Yes,
+                ColumnState::Unknown { checked } | ColumnState::Missing { checked, .. } => checked,
+            };
+            if checked.is_some_and(|last| last.elapsed() < Self::CHECK_INTERVAL) {
+                return CanCompress::No;
             }
-            start
+            *checked = Some(Instant::now());
+            CanCompress::Check
         }
 
         /// Return `true` if enough time has passed since the last attempt to add
         /// the column, and note that another attempt is being made
         fn start_attempt(&self) -> bool {
-            let mut last_attempt = self.last_attempt.write();
-            let wait = match *last_attempt {
+            let mut state = self.state.write();
+            let ColumnState::Missing { attempted, .. } = &mut *state else {
+                // Another task found the column after we looked
+                return false;
+            };
+            let wait = match *attempted {
                 Some((last, wait)) if last.elapsed() < wait => return false,
                 Some((_, wait)) => (2 * wait).min(Self::MAX_RETRY_INTERVAL),
                 None => Self::MIN_RETRY_INTERVAL,
             };
-            *last_attempt = Some((Instant::now(), wait));
+            *attempted = Some((Instant::now(), wait));
             true
         }
 
@@ -324,10 +357,11 @@ mod data {
             conn: &mut AsyncPgConnection,
             namespace: &str,
         ) -> Result<bool, StoreError> {
-            let exists = *self.exists.read();
-            match exists {
-                Some(exists) => Ok(exists),
-                None => self.check(conn, namespace).await,
+            let state = *self.state.read();
+            match state {
+                ColumnState::Unknown { .. } => self.check(conn, namespace).await,
+                ColumnState::Missing { .. } => Ok(false),
+                ColumnState::Exists => Ok(true),
             }
         }
 
@@ -342,10 +376,19 @@ mod data {
                     .await?;
             // Nothing removes the column; another task must have found or added
             // it after our query if that did not see it
-            let mut known = self.exists.write();
-            let exists = exists || *known == Some(true);
-            *known = Some(exists);
-            Ok(exists)
+            let mut state = self.state.write();
+            match *state {
+                ColumnState::Exists => {}
+                _ if exists => *state = ColumnState::Exists,
+                ColumnState::Unknown { checked } => {
+                    *state = ColumnState::Missing {
+                        checked,
+                        attempted: None,
+                    }
+                }
+                ColumnState::Missing { .. } => {}
+            }
+            Ok(matches!(*state, ColumnState::Exists))
         }
     }
 
@@ -1043,18 +1086,12 @@ mod data {
             Ok(())
         }
 
-        /// Return whether we can store compressed blocks if we can tell without
-        /// asking the database
-        pub(super) fn can_compress(&self) -> Option<bool> {
-            let Storage::Private(Schema { blocks, .. }) = self else {
-                return Some(false);
-            };
-            let column = &blocks.zstd_column;
-            let exists = *column.exists.read();
-            match exists {
-                Some(true) => Some(true),
-                _ if column.start_check() => None,
-                _ => Some(false),
+        /// Return whether we can store compressed blocks, or whether we need to
+        /// ask the database to find out
+        pub(super) fn can_compress(&self) -> CanCompress {
+            match self {
+                Storage::Shared => CanCompress::No,
+                Storage::Private(Schema { blocks, .. }) => blocks.zstd_column.can_compress(),
             }
         }
 
@@ -2921,8 +2958,9 @@ impl ChainStore {
         let mut compression = self.block_compression;
         if compression != BlockCompression::None {
             let can_compress = match self.storage.can_compress() {
-                Some(can_compress) => can_compress,
-                None => {
+                data::CanCompress::Yes => true,
+                data::CanCompress::No => false,
+                data::CanCompress::Check => {
                     let mut conn = self.pool.get_permitted().await?;
                     self.storage
                         .prepare_compression(&self.logger, &mut conn)
