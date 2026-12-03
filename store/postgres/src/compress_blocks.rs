@@ -371,6 +371,60 @@ fn wal_file_end(name: &str, segment_size: u64) -> Option<u64> {
     Some((high << 32) + (segment + 1) * segment_size)
 }
 
+/// What the WAL archiver reports
+#[derive(QueryableByName)]
+struct Archiver {
+    #[diesel(sql_type = Bool)]
+    archiving: bool,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_archived_wal: Option<String>,
+    #[diesel(sql_type = Bool)]
+    failing: bool,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_failed_wal: Option<String>,
+    /// The current WAL position
+    #[diesel(sql_type = BigInt)]
+    lsn: i64,
+    #[diesel(sql_type = BigInt)]
+    segment_size: i64,
+}
+
+impl Archiver {
+    /// Why the archiver holds back more than `max_backlog` bytes of WAL
+    fn holders(&self, max_backlog: u64) -> Vec<String> {
+        let mut holders = Vec::new();
+        if !self.archiving {
+            return holders;
+        }
+        if self.failing {
+            holders.push(format!(
+                "the WAL archiver fails to archive {}",
+                self.last_failed_wal.as_deref().unwrap_or("WAL")
+            ));
+        }
+        let archived = self
+            .last_archived_wal
+            .as_deref()
+            .and_then(|name| wal_file_end(name, self.segment_size as u64));
+        match archived {
+            Some(archived) => {
+                let behind = (self.lsn as u64).saturating_sub(archived);
+                if behind > max_backlog {
+                    holders.push(format!("the WAL archiver is {} MB behind", behind / MB));
+                }
+            }
+            // Until the archiver reports a WAL file it archived, for example
+            // after its stats were reset, it might be any distance behind
+            None => holders.push(format!(
+                "we can not tell how far behind the WAL archiver is since it reports no WAL file it \
+                 archived (last archived: {}); it does once it archives the next one",
+                self.last_archived_wal.as_deref().unwrap_or("none")
+            )),
+        }
+        holders
+    }
+}
+
 /// How much to do at once, and how long to pause after that
 struct Pace {
     batch_size: AdaptiveBatchSize,
@@ -1399,22 +1453,6 @@ impl BlocksCompressor {
             bytes: i64,
         }
 
-        #[derive(QueryableByName)]
-        struct Archiver {
-            #[diesel(sql_type = Bool)]
-            archiving: bool,
-            #[diesel(sql_type = Nullable<Text>)]
-            last_archived_wal: Option<String>,
-            #[diesel(sql_type = Bool)]
-            failing: bool,
-            #[diesel(sql_type = Nullable<Text>)]
-            last_failed_wal: Option<String>,
-            #[diesel(sql_type = BigInt)]
-            lsn: i64,
-            #[diesel(sql_type = BigInt)]
-            segment_size: i64,
-        }
-
         let max_backlog = max_backlog.min(i64::MAX as u64) as i64;
         let mut holders: Vec<_> = sql_query(
             "select slot_name::text as name,
@@ -1448,24 +1486,7 @@ impl BlocksCompressor {
         )
         .get_result(conn)
         .await?;
-        if archiver.archiving {
-            if archiver.failing {
-                holders.push(format!(
-                    "the WAL archiver fails to archive {}",
-                    archiver.last_failed_wal.as_deref().unwrap_or("WAL")
-                ));
-            }
-            let archived = archiver
-                .last_archived_wal
-                .as_deref()
-                .and_then(|name| wal_file_end(name, archiver.segment_size as u64));
-            if let Some(archived) = archived {
-                let behind = (archiver.lsn as u64).saturating_sub(archived);
-                if behind > max_backlog as u64 {
-                    holders.push(format!("the WAL archiver is {} MB behind", behind / MB));
-                }
-            }
-        }
+        holders.extend(archiver.holders(max_backlog as u64));
         Ok(holders)
     }
 
@@ -2017,6 +2038,55 @@ mod tests {
         // Pausing after a VACUUM does not change the batch size
         assert_eq!(secs(2.0), pace.pause(Duration::ZERO, 40 * MB));
         assert_eq!(MAX_BATCH_SIZE, pace.batch_size());
+    }
+
+    fn archiver(last_archived_wal: Option<&str>, lsn: u64) -> Archiver {
+        Archiver {
+            archiving: true,
+            last_archived_wal: last_archived_wal.map(str::to_string),
+            failing: false,
+            last_failed_wal: None,
+            lsn: lsn as i64,
+            segment_size: 16 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn archiver_backlog() {
+        const SEGMENT: u64 = 16 * 1024 * 1024;
+        const MAX: u64 = 8 * SEGMENT;
+
+        // Not archiving, or archiving and keeping up
+        let off = Archiver {
+            archiving: false,
+            ..archiver(None, 100 * SEGMENT)
+        };
+        assert!(off.holders(MAX).is_empty());
+        let wal = "000000010000000000000009";
+        assert!(archiver(Some(wal), 12 * SEGMENT).holders(MAX).is_empty());
+
+        // Too far behind, or failing
+        let behind = archiver(Some(wal), 30 * SEGMENT).holders(MAX);
+        assert_eq!(
+            vec!["the WAL archiver is 335 MB behind".to_string()],
+            behind
+        );
+        let failing = Archiver {
+            failing: true,
+            last_failed_wal: Some("00000001000000000000000A".to_string()),
+            ..archiver(Some(wal), 12 * SEGMENT)
+        };
+        assert_eq!(
+            vec!["the WAL archiver fails to archive 00000001000000000000000A".to_string()],
+            failing.holders(MAX)
+        );
+
+        // Without a file it archived, we can not tell how far behind it is
+        for name in [None, Some("00000002.history")] {
+            let unknown = archiver(name, 12 * SEGMENT).holders(MAX);
+            assert_eq!(1, unknown.len(), "{name:?}");
+            assert!(unknown[0].contains("can not tell"), "{unknown:?}");
+        }
     }
 
     #[test]

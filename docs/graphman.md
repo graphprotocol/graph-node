@@ -430,7 +430,8 @@ the command dies without cancelling its `VACUUM`, the server stops it within a f
 Postgres supports `client_connection_check_interval`.
 
 The command also pauses, saying why, while a replication slot or the WAL archiver holds back more than
-`--max-wal-backlog` of WAL or the archiver fails, and while a session, replication slot or prepared transaction
+`--max-wal-backlog` of WAL, while the archiver fails or reports no file it archived, which leaves how far
+behind it is unknown, and while a session, replication slot or prepared transaction
 older than its latest writes keeps `VACUUM` from removing old rows; it names what holds them back, and ignores
 other `VACUUM`s, which hold nothing back. It needs to
 see how far replicas are behind, which a user who is not a superuser can only do with the `pg_read_all_stats` or
