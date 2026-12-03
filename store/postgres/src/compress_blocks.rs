@@ -75,6 +75,10 @@ const MAX_ROUNDS_WITHOUT_PROGRESS: usize = 3;
 const CHUNKS_BATCH: i64 = 100_000;
 /// How often to tell the operator how far shrinking got
 const SHRINK_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// Which block owns which value in the TOAST table while we shrink it. It
+/// is a temporary table of the connection that shrinks, which nobody else
+/// sees and which goes away with the connection
+const CHUNKS_TABLE: &str = "pg_temp.compress_blocks_chunks";
 
 /// How long to wait before checking whether a reason to pause went away
 const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
@@ -657,8 +661,6 @@ pub(crate) struct BlocksCompressor {
     /// What the chain store knows about the blocks table
     storage: Storage,
     logger: Logger,
-    /// Which block owns which value in the TOAST table while we shrink it
-    chunks: String,
     /// Where VACUUM gets its connection
     pool: ConnectionPool,
     /// The process id of our VACUUM while it runs, and 0 otherwise
@@ -726,7 +728,6 @@ impl BlocksCompressor {
             .to_string();
         Ok(BlocksCompressor {
             progress: PROGRESS_TABLE.to_string(),
-            chunks: format!("{nsp}.compress_blocks_chunks"),
             nsp,
             blocks,
             storage,
@@ -917,10 +918,11 @@ impl BlocksCompressor {
         req: &ShrinkBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<ShrinkBlocksReport, StoreError> {
+        // Close the connection afterwards rather than put it back in the
+        // pool, so that the map and the memory for it go with it however
+        // shrinking ends
         let mut conn = CloseOnDrop(Some(conn));
-        let res = self.shrink_on(&mut conn, req, reporter).await;
-        conn.release();
-        res
+        self.shrink_on(&mut conn, req, reporter).await
     }
 
     /// Shrink as `role` to see what users without some privileges get
@@ -936,12 +938,7 @@ impl BlocksCompressor {
         conn.get()
             .batch_execute(&format!("set role \"{role}\""))
             .await?;
-        let res = self.shrink_on(&mut conn, req, reporter).await;
-        if let Some(open) = conn.0.as_mut() {
-            open.batch_execute("reset role").await?;
-        }
-        conn.release();
-        res
+        self.shrink_on(&mut conn, req, reporter).await
     }
 
     async fn shrink_on(
@@ -1005,10 +1002,9 @@ impl BlocksCompressor {
         // Whatever an earlier run left behind is outdated
         self.drop_chunks(conn).await?;
         conn.batch_execute(&format!(
-            "create unlogged table {chunks}(
+            "create temporary table {CHUNKS_TABLE}(
                  chunk_id oid primary key, hash bytea not null, size int8 not null);
-             create index on {chunks}(hash)",
-            chunks = self.chunks
+             create index on {CHUNKS_TABLE}(hash)"
         ))
         .await?;
         let res = self.shrink_rounds(conn, req, reporter, &toast).await;
@@ -1017,7 +1013,7 @@ impl BlocksCompressor {
             (Ok(report), Ok(())) => Ok(report),
             (Ok(_), Err(e)) | (Err(e), Ok(())) => Err(e),
             (Err(e), Err(drop)) => {
-                Err(anyhow!("{e:#}; dropping {} failed, too: {drop:#}", self.chunks).into())
+                Err(anyhow!("{e:#}; dropping {CHUNKS_TABLE} failed, too: {drop:#}").into())
             }
         }
     }
@@ -1060,7 +1056,7 @@ impl BlocksCompressor {
     }
 
     async fn drop_chunks(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
-        sql_query(format!("drop table if exists {}", self.chunks))
+        sql_query(format!("drop table if exists {CHUNKS_TABLE}"))
             .execute(conn)
             .await?;
         Ok(())
@@ -1097,10 +1093,7 @@ impl BlocksCompressor {
     async fn live_size(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
         let size = number(
             conn,
-            format!(
-                "select coalesce(sum(size), 0)::int8 as number from {}",
-                self.chunks
-            ),
+            format!("select coalesce(sum(size), 0)::int8 as number from {CHUNKS_TABLE}"),
         )
         .await?;
         Ok(size.unwrap_or(0) as u64)
@@ -1117,7 +1110,7 @@ impl BlocksCompressor {
             last: Option<i64>,
         }
 
-        sql_query(format!("truncate {}", self.chunks))
+        sql_query(format!("truncate {CHUNKS_TABLE}"))
             .execute(conn)
             .await?;
         let range: Range = sql_query(format!(
@@ -1143,7 +1136,7 @@ impl BlocksCompressor {
                   where number >= $1 and number < $2
                     and pg_column_toast_chunk_id(data_zstd) is not null
                  on conflict (chunk_id) do nothing",
-                chunks = self.chunks,
+                chunks = CHUNKS_TABLE,
                 blocks = self.blocks
             ))
             .bind::<BigInt, _>(first)
@@ -1164,15 +1157,14 @@ impl BlocksCompressor {
         owners: &[&[u8]],
         sizes: &[i64],
     ) -> Result<(), StoreError> {
-        sql_query(format!("delete from {} where hash = any($1)", self.chunks))
+        sql_query(format!("delete from {CHUNKS_TABLE} where hash = any($1)"))
             .bind::<Array<Bytea>, _>(hashes)
             .execute(conn)
             .await?;
         sql_query(format!(
-            "insert into {}(chunk_id, hash, size)
+            "insert into {CHUNKS_TABLE}(chunk_id, hash, size)
              select id::oid, hash, size from unnest($1, $2, $3) as v(id, hash, size)
-             on conflict (chunk_id) do update set hash = excluded.hash, size = excluded.size",
-            self.chunks
+             on conflict (chunk_id) do update set hash = excluded.hash, size = excluded.size"
         ))
         .bind::<Array<BigInt>, _>(ids)
         .bind::<Array<Bytea>, _>(owners)
@@ -1207,7 +1199,7 @@ impl BlocksCompressor {
              select c.hash, count(*)::int8 as values
                from ids left join {chunks} c on c.chunk_id = ids.chunk_id
               group by c.hash",
-            chunks = self.chunks
+            chunks = CHUNKS_TABLE
         ))
         .load::<Owner>(conn)
         .await?;

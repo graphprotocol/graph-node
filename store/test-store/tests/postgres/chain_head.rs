@@ -2799,6 +2799,70 @@ fn shrink_moves_blocks_as_they_are() {
 }
 
 #[test]
+fn shrink_keeps_its_map_in_a_temporary_table() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+        )
+        .await;
+        execute(&store, format!("vacuum {nsp}.blocks")).await;
+
+        // Look for the map while shrinking runs VACUUM
+        let maps = "select n.nspname || ' ' || c.relpersistence::text as name
+                      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                     where c.relname = 'compress_blocks_chunks' and c.relkind = 'r'"
+            .to_string();
+        let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        let mut reporter = TestReporter::with_hook({
+            let (store, maps, seen) = (store.cheap_clone(), maps.clone(), seen.clone());
+            move |step| {
+                let (store, maps, seen) = (store.cheap_clone(), maps.clone(), seen.clone());
+                async move {
+                    if step == CompressBlocksStep::Vacuum {
+                        let found = names(&store, maps).await;
+                        seen.lock().unwrap().push(found);
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let left = names(&store, maps).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.rounds > 0, "{report:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        for found in seen {
+            assert_eq!(1, found.len(), "{found:?}");
+            assert!(found[0].starts_with("pg_temp_"), "{found:?}");
+            assert!(found[0].ends_with(" t"), "{found:?}");
+        }
+        assert_eq!(Vec::<String>::new(), left);
+    })
+}
+
+#[test]
 fn receipts_of_compressed_block() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {
