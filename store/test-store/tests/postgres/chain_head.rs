@@ -1750,6 +1750,34 @@ fn vacuum_gives_way_to_others() {
 }
 
 #[test]
+fn compress_blocks_adds_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+
+        // Compressing blocks adds the column the way nodes do
+        let res = store
+            .compress_blocks(
+                &compress_request(BlockCompression::Zstd(1)),
+                &mut TestReporter::default(),
+            )
+            .await;
+        let storage = column_storage(&store, &nsp).await;
+        let compressed = raw_block(&store, &nsp, &BLOCK_ONE).await.is_compressed();
+        reset_compress_blocks(&store, &nsp).await;
+        restore_column(&store, &nsp).await;
+
+        res.unwrap();
+        assert_eq!(Some("e".to_string()), storage);
+        assert!(compressed);
+    })
+}
+
+#[test]
 fn receipts_of_compressed_block() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {

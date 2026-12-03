@@ -127,6 +127,7 @@ mod public {
 }
 
 pub use data::Storage;
+pub(crate) use data::ZSTD_COLUMN;
 
 /// Encapuslate access to the blocks table for a chain.
 mod data {
@@ -306,6 +307,9 @@ mod data {
     struct ZstdColumn {
         state: Arc<RwLock<ColumnState>>,
     }
+
+    /// The name of the column for compressed blocks
+    pub(crate) const ZSTD_COLUMN: &str = ZstdColumn::NAME;
 
     impl ZstdColumn {
         const NAME: &'static str = "data_zstd";
@@ -1099,10 +1103,33 @@ mod data {
             }
         }
 
+        /// The name of the blocks table including its schema, unless the
+        /// chain's blocks are in shared tables
+        pub(crate) fn blocks_qname(&self) -> Option<&str> {
+            match self {
+                Storage::Shared => None,
+                Storage::Private(Schema { blocks, .. }) => Some(&blocks.qname),
+            }
+        }
+
+        /// Ask the database whether the blocks table has the column for
+        /// compressed blocks
+        pub(crate) async fn has_zstd_column(
+            &self,
+            conn: &mut AsyncPgConnection,
+        ) -> Result<bool, StoreError> {
+            match self {
+                Storage::Shared => Ok(false),
+                Storage::Private(Schema { blocks, .. }) => {
+                    blocks.zstd_column.check(conn, &blocks.namespace).await
+                }
+            }
+        }
+
         /// Make it possible to store compressed blocks by adding the column for
         /// them. Return `false` if that does not work right now and blocks need
         /// to be stored uncompressed
-        pub(super) async fn prepare_compression(
+        pub(crate) async fn prepare_compression(
             &self,
             logger: &Logger,
             conn: &mut AsyncPgConnection,
@@ -3249,10 +3276,9 @@ impl ChainStore {
             )));
         }
         let conn = self.pool.get_permitted().await?;
-        Ok((
-            BlocksCompressor::new(&self.storage.to_string(), self.pool.clone()),
-            conn,
-        ))
+        let compressor =
+            BlocksCompressor::new(self.storage.clone(), self.logger.clone(), self.pool.clone())?;
+        Ok((compressor, conn))
     }
 
     /// Rewrite the blocks that are already stored so that they are stored

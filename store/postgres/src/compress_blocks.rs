@@ -11,9 +11,10 @@ use async_trait::async_trait;
 use diesel::sql_query;
 use diesel::sql_types::{Array, BigInt, Bool, Bytea, Integer, Jsonb, Nullable, Text};
 use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
-use graph::prelude::{Error, StoreError, serde_json as json};
+use graph::prelude::{Error, Logger, StoreError, serde_json as json};
 
 use crate::block_compression::{BlockCompression, decompress, is_placeholder};
+use crate::chain_store::{Storage, ZSTD_COLUMN as ZSTD};
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{AsyncPgConnection, ConnectionPool, advisory_lock, catalog, copy};
 
@@ -115,6 +116,8 @@ pub enum CompressBlocksPause {
     VacuumGaveWay { table: String, waiters: Vec<String> },
     /// A VACUUM that prevents transaction ID wraparound runs on the table
     Wraparound { table: String, pids: Vec<i64> },
+    /// We could not add the column for compressed blocks yet
+    NoColumn { table: String },
     /// The table grew by more than we allow, which happens when VACUUM can
     /// not clean up after us
     Growth {
@@ -147,6 +150,10 @@ impl fmt::Display for CompressBlocksPause {
                 "stopped VACUUM of {table} since others waited for a lock on it: {}; \
                  trying again once nobody waits",
                 waiters.join(", ")
+            ),
+            CompressBlocksPause::NoColumn { table } => write!(
+                f,
+                "could not add the column {ZSTD} to {table} yet; trying again later"
             ),
             CompressBlocksPause::Growth {
                 table,
@@ -481,13 +488,16 @@ struct State {
     start_size: u64,
 }
 
-/// Compress the blocks in the table `{nsp}.blocks`
+/// Compress the blocks of a chain that has its own schema
 pub(crate) struct BlocksCompressor {
     nsp: String,
     /// The table with the blocks
     blocks: String,
     /// How far we got
     progress: String,
+    /// What the chain store knows about the blocks table
+    storage: Storage,
+    logger: Logger,
     /// Where VACUUM gets its connection
     pool: ConnectionPool,
 }
@@ -500,13 +510,24 @@ fn lock_id(nsp: &str) -> Result<i32, StoreError> {
 }
 
 impl BlocksCompressor {
-    pub(crate) fn new(nsp: &str, pool: ConnectionPool) -> Self {
-        BlocksCompressor {
-            nsp: nsp.to_string(),
-            blocks: format!("{nsp}.blocks"),
+    pub(crate) fn new(
+        storage: Storage,
+        logger: Logger,
+        pool: ConnectionPool,
+    ) -> Result<Self, StoreError> {
+        let nsp = storage.to_string();
+        let blocks = storage
+            .blocks_qname()
+            .ok_or_else(|| anyhow!("the blocks in {nsp} are shared with other chains"))?
+            .to_string();
+        Ok(BlocksCompressor {
             progress: format!("{nsp}.compress_blocks_progress"),
+            nsp,
+            blocks,
+            storage,
+            logger,
             pool,
-        }
+        })
     }
 
     fn lock_id(&self) -> Result<i32, StoreError> {
@@ -585,7 +606,7 @@ impl BlocksCompressor {
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
-        if !catalog::table_has_column(conn, &self.nsp, "blocks", "data_zstd").await? {
+        if !self.storage.has_zstd_column(conn).await? {
             if req.compression == BlockCompression::None {
                 reporter.message(&format!("{} has no compressed blocks", self.blocks));
                 return Ok(CompressBlocksProgress {
@@ -935,28 +956,21 @@ impl BlocksCompressor {
 
     /// Add the column for compressed blocks, and try that several times if
     /// the table is locked
+    /// Add the column for compressed blocks the way nodes do, and wait while
+    /// that is not possible
     async fn add_zstd_column(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(), StoreError> {
-        let stmt = format!(
-            "alter table {} add column if not exists data_zstd bytea, \
-                          alter column data_zstd set storage external",
-            self.blocks
-        );
-        let mut attempts = 0;
-        loop {
-            let failure = conn
-                .transaction::<_, StoreError, _>(async |conn| try_lock(conn, &stmt).await)
-                .await?;
-            let Some(failure) = failure else {
-                reporter.message(&format!("added the column data_zstd to {}", self.blocks));
-                return Ok(());
-            };
-            attempts += 1;
-            self.locked(reporter, failure, attempts).await?;
+        while !self.storage.prepare_compression(&self.logger, conn).await? {
+            reporter.paused(&CompressBlocksPause::NoColumn {
+                table: self.blocks.clone(),
+            })?;
+            tokio::time::sleep(PAUSE_INTERVAL).await;
         }
+        reporter.message(&format!("{} has the column {ZSTD}", self.blocks));
+        Ok(())
     }
 
     /// Tell the reporter that we could not lock the table, and wait or fail if
@@ -1146,11 +1160,11 @@ impl BlocksCompressor {
         // need it to uncompress blocks
         let data_zstd = match compression {
             BlockCompression::Zstd(_) => "null::bytea",
-            BlockCompression::None => "data_zstd",
+            BlockCompression::None => ZSTD,
         };
         let select = format!(
             "select hash, number, xmin::text as xmin, data, {data_zstd} as data_zstd,
-                    (pg_column_size(data) + coalesce(pg_column_size(data_zstd), 0))::int8 as size
+                    (pg_column_size(data) + coalesce(pg_column_size({ZSTD}), 0))::int8 as size
                from {}",
             self.blocks
         );
@@ -1325,12 +1339,12 @@ impl BlocksCompressor {
             } else {
                 sql_query(format!(
                     "update {blocks} b
-                        set data = coalesce(v.data, b.data), data_zstd = v.data_zstd
+                        set data = coalesce(v.data, b.data), {ZSTD} = v.data_zstd
                        from unnest($1, $2, $3, $4) as v(hash, xmin, data, data_zstd)
                       where b.hash = v.hash and b.xmin = v.xmin::xid
                      returning b.hash,
                                (pg_column_size(b.data)
-                                + coalesce(pg_column_size(b.data_zstd), 0))::int8 as size",
+                                + coalesce(pg_column_size(b.{ZSTD}), 0))::int8 as size",
                     blocks = self.blocks
                 ))
                 .bind::<Array<Bytea>, _>(&hashes)
