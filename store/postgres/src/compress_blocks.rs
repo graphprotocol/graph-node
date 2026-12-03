@@ -982,13 +982,21 @@ impl BlocksCompressor {
         };
         let res = match watched {
             Watched::Finished(res) => res.map(|()| Vec::new()).map_err(StoreError::from),
-            Watched::GiveWay(waiters) => match self.cancel_vacuum(conn, pid).await {
-                Ok(()) => match vacuum.await {
-                    Ok(()) => Ok(Vec::new()),
-                    Err(_) => Ok(waiters),
-                },
-                Err(e) => Err(e),
-            },
+            Watched::GiveWay(waiters) => {
+                let cancelled = self.cancel_vacuum(conn, pid).await;
+                let ended = tokio::time::timeout(CANCEL_WAIT, &mut vacuum).await;
+                match (cancelled, ended) {
+                    // Our VACUUM finished before the cancel reached it
+                    (Ok(()), Ok(Ok(()))) => Ok(Vec::new()),
+                    (Ok(()), Ok(Err(_))) => Ok(waiters),
+                    (Err(e), _) => Err(e),
+                    (Ok(()), Err(_)) => Err(anyhow!(
+                        "our VACUUM did not stop within {}s of cancelling it",
+                        CANCEL_WAIT.as_secs()
+                    )
+                    .into()),
+                }
+            }
             // Never leave our VACUUM running when we stop watching it
             Watched::Failed(e) => {
                 let cancelled = self.cancel_vacuum(conn, pid).await;
