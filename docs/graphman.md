@@ -429,6 +429,12 @@ the database does not answer, or Ctrl-C is pressed again, the command stops at o
 the command dies without cancelling its `VACUUM`, the server stops it within a few seconds on systems where
 Postgres supports `client_connection_check_interval`.
 
+The command also pauses, saying why, while a replication slot or the WAL archiver holds back more than
+`--max-wal-backlog` of WAL or the archiver fails, and while a session, replication slot or prepared transaction
+older than its latest writes keeps `VACUUM` from removing old rows; it names what holds them back. It needs to
+see how far replicas are behind, which a user who is not a superuser can only do with the `pg_read_all_stats` or
+`pg_monitor` role, and refuses to start without it when there are replicas.
+
 ### COSTS
 
 - Rewriting blocks writes much more WAL than the compressed blocks take up: about 1.6 times the old size of the
@@ -439,7 +445,7 @@ Postgres supports `client_connection_check_interval`.
   1 GiB and the size of the index of the `blocks` table's TOAST table, or half again as much for blocks of a few
   KB, whose TOAST chunks leave some space unused (plus, when uncompressing, the difference between the
   uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL written until the next
-  checkpoint and for any WAL that replication slots or archiving hold back.
+  checkpoint plus up to `--max-wal-backlog` that replication slots or archiving hold back.
 - Filesystem snapshots and incremental backups keep the old blocks, so the space on their disks is only freed
   once they expire.
 
@@ -458,6 +464,8 @@ blocks again.
 - `--max-rate`: how many MB of WAL the server may write per second at most. The default is 20
 - `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is the size of the index of
   the TOAST table of the `blocks` table, but at least 1 GiB, since each `VACUUM` reads all of that index
+- `--max-wal-backlog`: pause while a replication slot or the WAL archiver holds back more than this many GB of
+  WAL. The default is 8
 
 ### EXAMPLES
 
