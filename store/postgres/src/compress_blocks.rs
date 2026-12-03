@@ -100,8 +100,9 @@ pub struct CompressBlocksRequest {
 /// back to the disk
 #[derive(Clone, Debug)]
 pub struct ShrinkBlocksRequest {
-    /// Blocks that need to move are stored with this compression
-    pub compression: BlockCompression,
+    /// Store the blocks that move with this compression, or as they are
+    /// stored now if it is `None`
+    pub compression: Option<BlockCompression>,
     /// How many bytes of WAL to write per second at most
     pub max_wal_rate: u64,
     /// Pause while a replication slot or the WAL archiver holds back more
@@ -328,9 +329,10 @@ impl BlockRow {
     }
 
     /// Return how to rewrite the row so that its data moves to wherever
-    /// Postgres finds space, stored with `compression`. Compressed blocks
-    /// keep their bytes. `data_zstd` must have been read
-    fn relocate(self, compression: BlockCompression) -> Result<Option<Rewrite>, Error> {
+    /// Postgres finds space, stored with `compression`, or as it is if that
+    /// is `None`. Compressed blocks keep their bytes. `data_zstd` must have
+    /// been read
+    fn relocate(self, compression: Option<BlockCompression>) -> Result<Option<Rewrite>, Error> {
         let BlockRow {
             hash,
             xmin,
@@ -340,16 +342,16 @@ impl BlockRow {
             ..
         } = self;
         let (data, data_zstd) = match (compression, is_placeholder(&data)) {
-            (BlockCompression::Zstd(_), true) => {
+            (Some(BlockCompression::Zstd(_)) | None, true) => {
                 let bytes = data_zstd.ok_or_else(|| anyhow!("there is no compressed data"))?;
                 (None, Some(bytes))
             }
-            (BlockCompression::Zstd(_), false) => match compress_block(&data, compression)? {
+            (Some(zstd @ BlockCompression::Zstd(_)), false) => match compress_block(&data, zstd)? {
                 Some((placeholder, bytes)) => (Some(placeholder), Some(bytes)),
                 None => (Some(data), None),
             },
-            (BlockCompression::None, true) => (Some(uncompress_block(data_zstd)?), None),
-            (BlockCompression::None, false) => (Some(data), None),
+            (Some(BlockCompression::None), true) => (Some(uncompress_block(data_zstd)?), None),
+            (Some(BlockCompression::None) | None, false) => (Some(data), None),
         };
         Ok(Some(Rewrite {
             hash,
@@ -587,10 +589,11 @@ struct Toast {
 /// What we rewrite blocks for
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
-    /// Store the blocks with a compression, and remember how far we got
-    Run,
-    /// Move the blocks within the TOAST table, and remember where they went
-    Shrink,
+    /// Store the blocks with this compression, and remember how far we got
+    Run(BlockCompression),
+    /// Move the blocks within the TOAST table, stored with this compression
+    /// or as they are, and remember where they went
+    Shrink(Option<BlockCompression>),
 }
 
 /// Which blocks to rewrite
@@ -965,14 +968,14 @@ impl BlocksCompressor {
     ) -> Result<ShrinkBlocksReport, StoreError> {
         self.check_shrink(conn).await?;
         if !self.storage.has_zstd_column(conn).await? {
-            if req.compression == BlockCompression::None {
+            let Some(BlockCompression::Zstd(_)) = req.compression else {
                 return Err(anyhow!(
                     "{} has never had compressed blocks; shrink it with compression to \
                      compress blocks as they move",
                     self.blocks
                 )
                 .into());
-            }
+            };
             self.add_zstd_column(conn, reporter).await?;
         }
         self.check_owner(conn).await?;
@@ -1229,10 +1232,7 @@ impl BlocksCompressor {
         let Toast { name, window, .. } = toast;
         let window = *window;
         let mut state = State {
-            progress: CompressBlocksProgress {
-                compression: req.compression,
-                ..Default::default()
-            },
+            progress: CompressBlocksProgress::default(),
             retry: Vec::new(),
             // We only run VACUUM at the end of each round, and the table
             // grows by at most what one round moves
@@ -1285,7 +1285,15 @@ impl BlocksCompressor {
                 self.map_chunks(conn).await?;
             }
             unknown = self
-                .shrink_round(conn, reporter, &mut pace, &mut state, toast, stalled > 0)
+                .shrink_round(
+                    conn,
+                    reporter,
+                    &mut pace,
+                    &mut state,
+                    toast,
+                    req.compression,
+                    stalled > 0,
+                )
                 .await?;
             if let Some(held) = self.vacuum(conn, reporter, &pace, &mut state, true).await? {
                 return Err(anyhow!(
@@ -1326,6 +1334,7 @@ impl BlocksCompressor {
         pace: &mut Pace,
         state: &mut State,
         toast: &Toast,
+        compression: Option<BlockCompression>,
         mut mapped: bool,
     ) -> Result<u64, StoreError> {
         let Toast { name, page, window } = toast;
@@ -1355,8 +1364,7 @@ impl BlocksCompressor {
                 let done = self
                     .rewrite(
                         conn,
-                        state.progress.compression,
-                        Pass::Shrink,
+                        Pass::Shrink(compression),
                         reporter,
                         &Batch::Hashes(batch),
                         state,
@@ -1424,8 +1432,7 @@ impl BlocksCompressor {
             let done = self
                 .rewrite(
                     conn,
-                    req.compression,
-                    Pass::Run,
+                    Pass::Run(req.compression),
                     reporter,
                     &batch,
                     &mut state,
@@ -2236,14 +2243,13 @@ impl BlocksCompressor {
         &self,
         conn: &mut AsyncPgConnection,
         batch: &Batch<'_>,
-        compression: BlockCompression,
         pass: Pass,
     ) -> Result<Vec<BlockRow>, StoreError> {
         // Compressing a block replaces `data_zstd`, and we therefore only
         // need it to uncompress blocks or to move them
-        let data_zstd = match (compression, pass) {
-            (BlockCompression::Zstd(_), Pass::Run) => "null::bytea",
-            _ => ZSTD,
+        let data_zstd = match pass {
+            Pass::Run(BlockCompression::Zstd(_)) => "null::bytea",
+            Pass::Run(BlockCompression::None) | Pass::Shrink(_) => ZSTD,
         };
         let select = format!(
             "select hash, number, xmin::text as xmin, data, {data_zstd} as data_zstd,
@@ -2274,7 +2280,6 @@ impl BlocksCompressor {
     async fn rewrite(
         &self,
         conn: &mut AsyncPgConnection,
-        compression: BlockCompression,
         pass: Pass,
         reporter: &mut dyn CompressBlocksReporter,
         batch: &Batch<'_>,
@@ -2283,7 +2288,7 @@ impl BlocksCompressor {
         let start = Instant::now();
         let wal_start = self.wal_lsn(conn).await?;
 
-        let rows = self.read(conn, batch, compression, pass).await?;
+        let rows = self.read(conn, batch, pass).await?;
         if let Batch::Numbers { first, last } = batch {
             reporter
                 .reached(CompressBlocksStep::Read {
@@ -2298,7 +2303,7 @@ impl BlocksCompressor {
             Batch::Numbers { .. } => rows.iter().map(|row| row.hash.clone()).collect(),
             Batch::Hashes(hashes) => hashes.iter().cloned().collect(),
         };
-        let (rewrites, failed) = Self::plan(rows, compression, pass, reporter).await?;
+        let (rewrites, failed) = Self::plan(rows, pass, reporter).await?;
         let next_block = match batch {
             Batch::Numbers { last, .. } => Some(last + 1),
             Batch::Hashes(_) => None,
@@ -2317,7 +2322,7 @@ impl BlocksCompressor {
             .await?;
         done.elapsed = start.elapsed();
         done.wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
-        if pass == Pass::Run {
+        if let Pass::Run(_) = pass {
             state.retry = std::mem::take(&mut done.retry);
         }
         let progress = &mut state.progress;
@@ -2339,7 +2344,6 @@ impl BlocksCompressor {
     /// and we therefore do that on another thread
     async fn plan(
         rows: Vec<BlockRow>,
-        compression: BlockCompression,
         pass: Pass,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(Vec<Rewrite>, usize), StoreError> {
@@ -2349,8 +2353,8 @@ impl BlocksCompressor {
             for row in rows {
                 let number = row.number;
                 let rewrite = match pass {
-                    Pass::Run => row.rewrite(compression),
-                    Pass::Shrink => row.relocate(compression),
+                    Pass::Run(compression) => row.rewrite(compression),
+                    Pass::Shrink(compression) => row.relocate(compression),
                 };
                 match rewrite {
                     Ok(Some(rewrite)) => rewrites.push(rewrite),
@@ -2410,11 +2414,11 @@ impl BlocksCompressor {
 
         // Only Postgres 17 and later can tell, and only shrinking needs it
         let chunks = match pass {
-            Pass::Run => {
+            Pass::Run(_) => {
                 "null::int8 as data_chunk, null::int8 as data_size,
                  null::int8 as zstd_chunk, null::int8 as zstd_size"
             }
-            Pass::Shrink => {
+            Pass::Shrink(_) => {
                 "pg_column_toast_chunk_id(data)::int8 as data_chunk,
                  pg_column_size(data)::int8 as data_size,
                  pg_column_toast_chunk_id(data_zstd)::int8 as zstd_chunk,
@@ -2504,7 +2508,7 @@ impl BlocksCompressor {
             }
             done.new_bytes = stored.iter().map(|row| row.size as u64).sum();
 
-            if pass == Pass::Shrink {
+            if let Pass::Shrink(_) = pass {
                 // Blocks we could not move stay where they are until the
                 // next round finds them again
                 let mut ids = Vec::new();
@@ -2599,7 +2603,7 @@ impl BlocksCompressor {
                 self.wait_until_clear(conn, reporter, state).await?;
                 let batch = Batch::Hashes(hashes);
                 let done = self
-                    .rewrite(conn, req.compression, Pass::Run, reporter, &batch, state)
+                    .rewrite(conn, Pass::Run(req.compression), reporter, &batch, state)
                     .await?;
                 reporter.progress(&state.progress);
                 tokio::time::sleep(pace.pause(done.elapsed, done.wal_bytes)).await;
@@ -2722,8 +2726,22 @@ mod tests {
             (rewrite.data, rewrite.data_zstd)
         };
 
+        // By default, blocks move as they are stored: compressed blocks keep
+        // their bytes, and uncompressed blocks stay uncompressed and lose
+        // outdated compressed data
+        assert_eq!(
+            (None, Some(bytes.clone())),
+            relocate(&placeholder, Some(&bytes), None)
+        );
+        for data_zstd in [None, Some(&vec![1, 2, 3])] {
+            assert_eq!(
+                (Some(block.clone()), None),
+                relocate(&block, data_zstd, None)
+            );
+        }
+
         // Compressed blocks keep their bytes, even with another level
-        let zstd = BlockCompression::Zstd(9);
+        let zstd = Some(BlockCompression::Zstd(9));
         assert_eq!(
             (None, Some(bytes.clone())),
             relocate(&placeholder, Some(&bytes), zstd)
@@ -2741,7 +2759,7 @@ mod tests {
 
         // Without compression, compressed blocks are uncompressed, and
         // uncompressed blocks move as they are
-        let none = BlockCompression::None;
+        let none = Some(BlockCompression::None);
         assert_eq!(
             (Some(block.clone()), None),
             relocate(&placeholder, Some(&bytes), none)
@@ -2752,7 +2770,7 @@ mod tests {
         );
 
         // Damaged blocks are left as they are
-        for compression in [zstd, none] {
+        for compression in [None, zstd, none] {
             row(placeholder.clone(), None)
                 .relocate(compression)
                 .unwrap_err();

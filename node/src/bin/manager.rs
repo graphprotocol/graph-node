@@ -637,9 +637,10 @@ pub enum CompressBlocksCommand {
     /// moving the blocks at the end of the table forward and truncating it.
     /// Needs Postgres 17 or later
     Shrink {
-        /// How to store blocks that move and are not stored like that yet
-        #[clap(long, default_value = "zstd:1")]
-        compression: BlockCompression,
+        /// How to store the blocks that move; without it, blocks move as
+        /// they are stored
+        #[clap(long)]
+        compression: Option<BlockCompression>,
         /// How many MB of WAL to write per second at most
         #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
         max_rate: u64,

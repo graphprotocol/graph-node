@@ -419,7 +419,8 @@ when it starts that it can not check. The files of the table do not get smaller,
 reused for new blocks.
 
 `shrink` gives the freed space back to the disk: it moves the blocks stored at the end of the table's TOAST table
-into free space nearer its start, and lets `VACUUM` cut off the empty end. It repeats that until the TOAST table
+into free space nearer its start, as they are stored unless `--compression` says otherwise, and lets `VACUUM`
+cut off the empty end. It repeats that until the TOAST table
 is within about 10% of the size of the block data in it, or stops getting smaller. It needs Postgres 17 or later,
 and needs to read the TOAST table, which a user who is not a superuser can only do after a superuser runs
 `grant usage on schema pg_toast to <user>`. While it works, it keeps a map from the data in the TOAST table to
@@ -466,8 +467,7 @@ role, and refuses to start without it when there are replicas.
 
 Set `block_compression = "none"` on every node so that new blocks are stored uncompressed, then run
 `run --compression none`, which writes compressed blocks back uncompressed. That needs room for the uncompressed
-blocks again. `shrink --compression none` then gives the space that the compressed blocks took up back to the
-disk.
+blocks again. `shrink` then gives back to the disk whatever space that leaves free in the table.
 
 ### OPTIONS
 
@@ -481,8 +481,11 @@ disk.
 - `--max-wal-backlog`: pause while a replication slot or the WAL archiver holds back more than this many GB of
   WAL. The default is 8
 
-`shrink` has the options `--compression`, which says how to store the blocks it moves that are not stored like
-that yet, `--max-rate` and `--max-wal-backlog`, with the same defaults.
+`shrink` has these options:
+
+- `--compression`: store the blocks that move this way, so that `zstd:1` compresses uncompressed blocks and
+  `none` uncompresses compressed ones. Without it, blocks move as they are stored
+- `--max-rate` and `--max-wal-backlog`: as for `run`, with the same defaults
 
 ### EXAMPLES
 

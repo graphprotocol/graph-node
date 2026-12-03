@@ -2654,7 +2654,7 @@ async fn toast_size(store: &DieselChainStore, namespace: &str) -> ToastSize {
 
 fn shrink_request() -> ShrinkBlocksRequest {
     ShrinkBlocksRequest {
-        compression: BlockCompression::Zstd(1),
+        compression: Some(BlockCompression::Zstd(1)),
         max_wal_rate: 1_000_000_000_000,
         max_wal_backlog: 1_000_000_000_000,
         window: Some(1 << 20),
@@ -2735,6 +2735,66 @@ fn shrink_blocks_table() {
             "{err}"
         );
         reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn shrink_moves_blocks_as_they_are() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the first blocks frees space at the start of the table,
+        // and uncompressed blocks sit at its end
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+        )
+        .await;
+        execute(&store, format!("vacuum {nsp}.blocks")).await;
+        let uncompressed = format!(
+            "select number::text as name from {nsp}.blocks
+              where not coalesce((data->>'__zstd')::bool, false) order by number"
+        );
+        let plain = names(&store, uncompressed.clone()).await;
+        assert_eq!(203, plain.len());
+        let hashes: Vec<BlockHash> = names(
+            &store,
+            format!("select encode(hash, 'hex') as name from {nsp}.blocks"),
+        )
+        .await
+        .iter()
+        .map(|hash| hash.parse().unwrap())
+        .collect();
+        let read = read_blocks(&store, hashes.clone()).await;
+
+        // By default, blocks move as they are stored
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let report = store
+            .shrink_blocks(&req, &mut TestReporter::default())
+            .await
+            .unwrap();
+        let after = names(&store, uncompressed).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.blocks > 0, "{report:?}");
+        assert_eq!(plain, after);
+        assert_eq!(read, read_blocks(&store, hashes).await);
     })
 }
 

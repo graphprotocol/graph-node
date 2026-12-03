@@ -94,7 +94,7 @@ pub async fn run(
 
 pub async fn shrink(
     chain_store: Arc<ChainStore>,
-    compression: BlockCompression,
+    compression: Option<BlockCompression>,
     max_rate: u64,
     max_wal_backlog: u64,
 ) -> Result<(), Error> {
