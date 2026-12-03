@@ -26,6 +26,7 @@ use graph_store_postgres::Store as DieselStore;
 use graph_store_postgres::{
     BlockCompression, ChainStoreMetrics, CompressBlocksPause, CompressBlocksProgress,
     CompressBlocksReporter, CompressBlocksRequest, CompressBlocksStatus, CompressBlocksStep,
+    ShrinkBlocksRequest,
 };
 use graph_store_postgres::{ChainStore as DieselChainStore, layout_for_tests::FAKE_NETWORK_SHARED};
 
@@ -790,8 +791,13 @@ async fn reset_compress_blocks(store: &DieselChainStore, namespace: &str) {
 
 /// Read blocks through a chain store that has nothing cached in memory
 async fn read_stored_blocks(store: &DieselChainStore, blocks: &[&FakeBlock]) -> Vec<String> {
-    let store = compressing_store(store, BlockCompression::None);
     let hashes = blocks.iter().map(|block| block.block_hash()).collect();
+    read_blocks(store, hashes).await
+}
+
+/// Read the blocks with the given hashes through the chain store
+async fn read_blocks(store: &DieselChainStore, hashes: Vec<BlockHash>) -> Vec<String> {
+    let store = compressing_store(store, BlockCompression::None);
     let mut blocks: Vec<_> = store
         .blocks(hashes)
         .await
@@ -2607,6 +2613,127 @@ fn pause_while_a_slot_holds_wal() {
             "{err}"
         );
         assert!(!raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+/// The size of the TOAST table of the blocks table, and of the block data in it
+#[derive(Debug)]
+struct ToastSize {
+    toast: i64,
+    live: i64,
+}
+
+async fn toast_size(store: &DieselChainStore, namespace: &str) -> ToastSize {
+    #[derive(diesel::QueryableByName)]
+    struct Size {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        toast: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        live: i64,
+    }
+
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    let size: Size = diesel::sql_query(format!(
+        "select pg_relation_size(reltoastrelid)::int8 as toast,
+                (select coalesce(sum(pg_column_size(data))
+                                   filter (where pg_column_toast_chunk_id(data) is not null), 0)
+                        + coalesce(sum(pg_column_size(data_zstd))
+                                   filter (where pg_column_toast_chunk_id(data_zstd) is not null), 0)
+                   from {namespace}.blocks)::int8 as live
+           from pg_class where oid = '{namespace}.blocks'::regclass"
+    ))
+    .get_result(&mut conn)
+    .await
+    .unwrap();
+    ToastSize {
+        toast: size.toast,
+        live: size.live,
+    }
+}
+
+fn shrink_request() -> ShrinkBlocksRequest {
+    ShrinkBlocksRequest {
+        compression: BlockCompression::Zstd(1),
+        max_wal_rate: 1_000_000_000_000,
+        max_wal_backlog: 1_000_000_000_000,
+        window: Some(1 << 20),
+    }
+}
+
+#[test]
+fn shrink_blocks_table() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            let err = store
+                .shrink_blocks(&shrink_request(), &mut TestReporter::default())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Postgres 17"), "{err}");
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Compressing leaves the space the uncompressed blocks took up
+        // inside the table. Blocks of realistic size waste little space at
+        // the end of their last page in the TOAST table
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        compress_blocks(&store, BlockCompression::Zstd(1))
+            .await
+            .unwrap();
+        let hashes: Vec<BlockHash> = names(
+            &store,
+            format!("select encode(hash, 'hex') as name from {nsp}.blocks"),
+        )
+        .await
+        .iter()
+        .map(|hash| hash.parse().unwrap())
+        .collect();
+        let read = read_blocks(&store, hashes.clone()).await;
+        let tables_before = tables(&store, &nsp).await;
+        let before = toast_size(&store, &nsp).await;
+        assert!(before.toast > 2 * before.live, "{before:?}");
+
+        let report = store
+            .shrink_blocks(&shrink_request(), &mut TestReporter::default())
+            .await
+            .unwrap();
+        let after = toast_size(&store, &nsp).await;
+        assert!(report.done, "{report:?}");
+        assert!(10 * after.toast <= 12 * after.live, "{after:?}");
+        assert_eq!(
+            (before.toast, after.toast, after.live),
+            (
+                report.toast_before as i64,
+                report.toast_after as i64,
+                report.live as i64
+            )
+        );
+        assert_eq!(read, read_blocks(&store, hashes).await);
+        assert_eq!(tables_before, tables(&store, &nsp).await);
+
+        // A user who may not read TOAST tables learns how to change that
+        let role = "compress_blocks_no_toast";
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role}")).await;
+        let res = store
+            .shrink_blocks_as_for_tests(role, &shrink_request(), &mut TestReporter::default())
+            .await;
+        execute(&store, format!("drop role {role}")).await;
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("grant usage on schema pg_toast to {role}")),
+            "{err}"
+        );
         reset_compress_blocks(&store, &nsp).await;
     })
 }

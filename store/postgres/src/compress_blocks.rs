@@ -61,6 +61,20 @@ const MB: u64 = 1_000_000;
 /// The table that a database migration creates for the progress of each
 /// chain's run
 const PROGRESS_TABLE: &str = "public.compress_blocks_progress";
+/// Shrinking moves the blocks in this much of the end of the TOAST table at a
+/// time, and at least as much as the size of its index, which VACUUM reads
+const SHRINK_WINDOW: u64 = 256 << 20;
+/// How much of the window to look at in one query
+const SHRINK_SLICE: u64 = 1 << 30;
+/// Stop shrinking once the TOAST table is at most this much bigger than the
+/// data in it, or when it stopped shrinking for this many rounds
+const SHRINK_TARGET: f64 = 1.1;
+const MAX_ROUNDS_WITHOUT_PROGRESS: usize = 3;
+/// How many block numbers to look at in one query when we find out which
+/// block owns which data in the TOAST table
+const CHUNKS_BATCH: i64 = 100_000;
+/// How often to tell the operator how far shrinking got
+const SHRINK_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long to wait before checking whether a reason to pause went away
 const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
@@ -80,6 +94,38 @@ pub struct CompressBlocksRequest {
     /// Pause while a replication slot or the WAL archiver holds back more
     /// than this many bytes of WAL
     pub max_wal_backlog: u64,
+}
+
+/// How to give the space that rewriting blocks freed inside the blocks table
+/// back to the disk
+#[derive(Clone, Debug)]
+pub struct ShrinkBlocksRequest {
+    /// Blocks that need to move are stored with this compression
+    pub compression: BlockCompression,
+    /// How many bytes of WAL to write per second at most
+    pub max_wal_rate: u64,
+    /// Pause while a replication slot or the WAL archiver holds back more
+    /// than this many bytes of WAL
+    pub max_wal_backlog: u64,
+    /// How many bytes at the end of the TOAST table to empty in each round
+    pub window: Option<u64>,
+}
+
+/// What shrinking the blocks table achieved
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShrinkBlocksReport {
+    pub rounds: usize,
+    /// How many blocks we moved
+    pub blocks: usize,
+    /// The size of the TOAST table before and after, and of the block data
+    /// in it at the end
+    pub toast_before: u64,
+    pub toast_after: u64,
+    pub live: u64,
+    pub wal_bytes: u64,
+    /// Whether the TOAST table ended up close to the size of its data. If
+    /// not, it stopped shrinking
+    pub done: bool,
 }
 
 /// How far compressing blocks has gotten
@@ -255,20 +301,14 @@ impl BlockRow {
                 if is_placeholder(&data) {
                     return Ok(None);
                 }
-                let Some((placeholder, bytes)) = compression.encode(&data)? else {
+                let Some((placeholder, bytes)) = compress_block(&data, compression)? else {
                     return Ok(None);
                 };
-                anyhow::ensure!(
-                    json::from_slice::<json::Value>(&decompress(&bytes)?)? == data,
-                    "uncompressing the block produces different data"
-                );
                 (Some(placeholder), Some(bytes))
             }
             BlockCompression::None => {
                 if is_placeholder(&data) {
-                    let bytes = data_zstd.ok_or_else(|| anyhow!("there is no compressed data"))?;
-                    let block: json::Value = json::from_slice(&decompress(&bytes)?)?;
-                    (Some(block), None)
+                    (Some(uncompress_block(data_zstd)?), None)
                 } else if data_zstd.is_some() {
                     // Code that does not know about compressed blocks left an
                     // outdated value behind that readers ignore
@@ -286,6 +326,60 @@ impl BlockRow {
             old_size: size as u64,
         }))
     }
+
+    /// Return how to rewrite the row so that its data moves to wherever
+    /// Postgres finds space, stored with `compression`. Compressed blocks
+    /// keep their bytes. `data_zstd` must have been read
+    fn relocate(self, compression: BlockCompression) -> Result<Option<Rewrite>, Error> {
+        let BlockRow {
+            hash,
+            xmin,
+            data,
+            data_zstd,
+            size,
+            ..
+        } = self;
+        let (data, data_zstd) = match (compression, is_placeholder(&data)) {
+            (BlockCompression::Zstd(_), true) => {
+                let bytes = data_zstd.ok_or_else(|| anyhow!("there is no compressed data"))?;
+                (None, Some(bytes))
+            }
+            (BlockCompression::Zstd(_), false) => match compress_block(&data, compression)? {
+                Some((placeholder, bytes)) => (Some(placeholder), Some(bytes)),
+                None => (Some(data), None),
+            },
+            (BlockCompression::None, true) => (Some(uncompress_block(data_zstd)?), None),
+            (BlockCompression::None, false) => (Some(data), None),
+        };
+        Ok(Some(Rewrite {
+            hash,
+            xmin,
+            data,
+            data_zstd,
+            old_size: size as u64,
+        }))
+    }
+}
+
+/// Compress `data` and check that it uncompresses to the same data, or return
+/// `None` if the block should be stored as it is
+fn compress_block(
+    data: &json::Value,
+    compression: BlockCompression,
+) -> Result<Option<(json::Value, Vec<u8>)>, Error> {
+    let Some((placeholder, bytes)) = compression.encode(data)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        json::from_slice::<json::Value>(&decompress(&bytes)?)? == *data,
+        "uncompressing the block produces different data"
+    );
+    Ok(Some((placeholder, bytes)))
+}
+
+fn uncompress_block(data_zstd: Option<Vec<u8>>) -> Result<json::Value, Error> {
+    let bytes = data_zstd.ok_or_else(|| anyhow!("there is no compressed data"))?;
+    Ok(json::from_slice(&decompress(&bytes)?)?)
 }
 
 #[derive(QueryableByName)]
@@ -433,6 +527,19 @@ impl Archiver {
     }
 }
 
+/// VACUUM only truncates a table once this many pages or this fraction of it
+/// at its end are empty
+const TRUNCATE_PAGES: u64 = 1000;
+const TRUNCATE_FRACTION: u64 = 16;
+
+/// How many pages at the end of the TOAST table of `pages` pages to empty in
+/// a round: twice what VACUUM needs to truncate it if the window is smaller
+fn shrink_window_pages(window: u64, page: u64, pages: u64) -> u64 {
+    (window / page)
+        .max(2 * (pages / TRUNCATE_FRACTION).min(TRUNCATE_PAGES))
+        .max(1)
+}
+
 /// How much to do at once, and how long to pause after that
 struct Pace {
     batch_size: AdaptiveBatchSize,
@@ -467,6 +574,23 @@ impl Pace {
         self.batch_size.size = self.batch_size.size.clamp(1, MAX_BATCH_SIZE);
         self.pause(elapsed, wal_bytes)
     }
+}
+
+/// The TOAST table of the blocks table, and how much of its end to empty in
+/// each round of shrinking it
+struct Toast {
+    name: String,
+    page: u64,
+    window: u64,
+}
+
+/// What we rewrite blocks for
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Store the blocks with a compression, and remember how far we got
+    Run,
+    /// Move the blocks within the TOAST table, and remember where they went
+    Shrink,
 }
 
 /// Which blocks to rewrite
@@ -530,6 +654,8 @@ pub(crate) struct BlocksCompressor {
     /// What the chain store knows about the blocks table
     storage: Storage,
     logger: Logger,
+    /// Which block owns which value in the TOAST table while we shrink it
+    chunks: String,
     /// Where VACUUM gets its connection
     pool: ConnectionPool,
     /// The process id of our VACUUM while it runs, and 0 otherwise
@@ -597,6 +723,7 @@ impl BlocksCompressor {
             .to_string();
         Ok(BlocksCompressor {
             progress: PROGRESS_TABLE.to_string(),
+            chunks: format!("{nsp}.compress_blocks_chunks"),
             nsp,
             blocks,
             storage,
@@ -778,6 +905,480 @@ impl BlocksCompressor {
         .into())
     }
 
+    /// Give the space that rewriting blocks freed inside the blocks table
+    /// back to the disk by moving the blocks at the end of its TOAST table
+    /// into free space nearer the start and truncating the empty end
+    pub(crate) async fn shrink(
+        &self,
+        conn: PermittedConnection,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        let mut conn = CloseOnDrop(Some(conn));
+        let res = self.shrink_on(&mut conn, req, reporter).await;
+        conn.release();
+        res
+    }
+
+    /// Shrink as `role` to see what users without some privileges get
+    #[cfg(debug_assertions)]
+    pub(crate) async fn shrink_as_for_tests(
+        &self,
+        conn: PermittedConnection,
+        role: &str,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        let mut conn = CloseOnDrop(Some(conn));
+        conn.get()
+            .batch_execute(&format!("set role \"{role}\""))
+            .await?;
+        let res = self.shrink_on(&mut conn, req, reporter).await;
+        if let Some(open) = conn.0.as_mut() {
+            open.batch_execute("reset role").await?;
+        }
+        conn.release();
+        res
+    }
+
+    async fn shrink_on(
+        &self,
+        conn: &mut CloseOnDrop,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        self.lock(conn.get()).await?;
+        let res = tokio::select! {
+            res = self.shrink_locked(conn.get(), req, reporter) => res,
+            () = interrupted(&self.logger) => {
+                return self.stop_after_interrupt(conn, reporter).await;
+            }
+        };
+        self.unlock(conn.get(), res).await
+    }
+
+    async fn shrink_locked(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        self.check_shrink(conn).await?;
+        if !self.storage.has_zstd_column(conn).await? {
+            if req.compression == BlockCompression::None {
+                return Err(anyhow!(
+                    "{} has never had compressed blocks; shrink it with compression to \
+                     compress blocks as they move",
+                    self.blocks
+                )
+                .into());
+            }
+            self.add_zstd_column(conn, reporter).await?;
+        }
+        self.check_owner(conn).await?;
+
+        let name = text(
+            conn,
+            format!(
+                "select reltoastrelid::regclass::text as res from pg_class
+                  where oid = '{}'::regclass",
+                self.blocks
+            ),
+        )
+        .await?;
+        let page = number(
+            conn,
+            "select current_setting('block_size')::int8 as number".to_string(),
+        )
+        .await?
+        .unwrap_or(8192) as u64;
+        let window = match req.window {
+            Some(window) => window,
+            None => self.toast_index_size(conn).await?.max(SHRINK_WINDOW),
+        }
+        .max(page);
+        let toast = Toast { name, page, window };
+
+        // Whatever an earlier run left behind is outdated
+        self.drop_chunks(conn).await?;
+        conn.batch_execute(&format!(
+            "create unlogged table {chunks}(
+                 chunk_id oid primary key, hash bytea not null, size int8 not null);
+             create index on {chunks}(hash)",
+            chunks = self.chunks
+        ))
+        .await?;
+        let res = self.shrink_rounds(conn, req, reporter, &toast).await;
+        let dropped = self.drop_chunks(conn).await;
+        match (res, dropped) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Ok(_), Err(e)) | (Err(e), Ok(())) => Err(e),
+            (Err(e), Err(drop)) => {
+                Err(anyhow!("{e:#}; dropping {} failed, too: {drop:#}", self.chunks).into())
+            }
+        }
+    }
+
+    /// Shrinking needs to read the TOAST table and to know where the data
+    /// of each block is in it
+    async fn check_shrink(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        let version = number(
+            conn,
+            "select current_setting('server_version_num')::int8 as number".to_string(),
+        )
+        .await?
+        .unwrap_or(0);
+        if version < 170000 {
+            let shown = text(
+                conn,
+                "select current_setting('server_version') as res".to_string(),
+            )
+            .await?;
+            return Err(anyhow!(
+                "shrinking blocks needs Postgres 17 or later, but the database runs {shown}"
+            )
+            .into());
+        }
+        if !is_true(
+            conn,
+            "select has_schema_privilege('pg_toast', 'USAGE') as res".to_string(),
+        )
+        .await?
+        {
+            let user = text(conn, "select quote_ident(current_user) as res".to_string()).await?;
+            return Err(anyhow!(
+                "shrinking blocks needs to read the TOAST table of {}; as a superuser, run \
+                 `grant usage on schema pg_toast to {user}`",
+                self.blocks
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    async fn drop_chunks(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        sql_query(format!("drop table if exists {}", self.chunks))
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn toast_index_size(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
+        let size = number(
+            conn,
+            format!(
+                "select coalesce(sum(pg_relation_size(i.indexrelid)), 0)::int8 as number
+                   from pg_class c join pg_index i on i.indrelid = c.reltoastrelid
+                  where c.oid = '{}'::regclass",
+                self.blocks
+            ),
+        )
+        .await?;
+        Ok(size.unwrap_or(0) as u64)
+    }
+
+    async fn relation_size(
+        &self,
+        conn: &mut AsyncPgConnection,
+        relation: &str,
+    ) -> Result<u64, StoreError> {
+        let size = number(
+            conn,
+            format!("select pg_relation_size('{relation}')::int8 as number"),
+        )
+        .await?;
+        Ok(size.unwrap_or(0) as u64)
+    }
+
+    /// How much block data the TOAST table holds
+    async fn live_size(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
+        let size = number(
+            conn,
+            format!(
+                "select coalesce(sum(size), 0)::int8 as number from {}",
+                self.chunks
+            ),
+        )
+        .await?;
+        Ok(size.unwrap_or(0) as u64)
+    }
+
+    /// Find out which block owns which value in the TOAST table, a range of
+    /// block numbers at a time so that we never hold on to a snapshot long
+    async fn map_chunks(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        #[derive(QueryableByName)]
+        struct Range {
+            #[diesel(sql_type = Nullable<BigInt>)]
+            first: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            last: Option<i64>,
+        }
+
+        sql_query(format!("truncate {}", self.chunks))
+            .execute(conn)
+            .await?;
+        let range: Range = sql_query(format!(
+            "select min(number) as first, max(number) as last from {}",
+            self.blocks
+        ))
+        .get_result(conn)
+        .await?;
+        let (Some(mut first), Some(last)) = (range.first, range.last) else {
+            return Ok(());
+        };
+        while first <= last {
+            let end = first.saturating_add(CHUNKS_BATCH);
+            sql_query(format!(
+                "insert into {chunks}(chunk_id, hash, size)
+                 select pg_column_toast_chunk_id(data), hash, pg_column_size(data)
+                   from {blocks}
+                  where number >= $1 and number < $2
+                    and pg_column_toast_chunk_id(data) is not null
+                 union all
+                 select pg_column_toast_chunk_id(data_zstd), hash, pg_column_size(data_zstd)
+                   from {blocks}
+                  where number >= $1 and number < $2
+                    and pg_column_toast_chunk_id(data_zstd) is not null
+                 on conflict (chunk_id) do nothing",
+                chunks = self.chunks,
+                blocks = self.blocks
+            ))
+            .bind::<BigInt, _>(first)
+            .bind::<BigInt, _>(end)
+            .execute(conn)
+            .await?;
+            first = end;
+        }
+        Ok(())
+    }
+
+    /// Remember where the data of the blocks `hashes` is now
+    async fn record_chunks(
+        &self,
+        conn: &mut AsyncPgConnection,
+        hashes: &[&[u8]],
+        ids: &[i64],
+        owners: &[&[u8]],
+        sizes: &[i64],
+    ) -> Result<(), StoreError> {
+        sql_query(format!("delete from {} where hash = any($1)", self.chunks))
+            .bind::<Array<Bytea>, _>(hashes)
+            .execute(conn)
+            .await?;
+        sql_query(format!(
+            "insert into {}(chunk_id, hash, size)
+             select id::oid, hash, size from unnest($1, $2, $3) as v(id, hash, size)
+             on conflict (chunk_id) do update set hash = excluded.hash, size = excluded.size",
+            self.chunks
+        ))
+        .bind::<Array<BigInt>, _>(ids)
+        .bind::<Array<Bytea>, _>(owners)
+        .bind::<Array<BigInt>, _>(sizes)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// The blocks that own values stored in the pages `first` up to `end` of
+    /// the TOAST table, and how many values there belong to blocks we do not
+    /// know about
+    async fn owners(
+        &self,
+        conn: &mut AsyncPgConnection,
+        toast: &str,
+        first: u64,
+        end: u64,
+    ) -> Result<(Vec<Vec<u8>>, u64), StoreError> {
+        #[derive(QueryableByName)]
+        struct Owner {
+            #[diesel(sql_type = Nullable<Bytea>)]
+            hash: Option<Vec<u8>>,
+            #[diesel(sql_type = BigInt)]
+            values: i64,
+        }
+
+        // Postgres reads only these pages with a TID range scan
+        let owners = sql_query(format!(
+            "with ids as (select distinct chunk_id from {toast}
+                           where ctid >= '({first},0)'::tid and ctid < '({end},0)'::tid)
+             select c.hash, count(*)::int8 as values
+               from ids left join {chunks} c on c.chunk_id = ids.chunk_id
+              group by c.hash",
+            chunks = self.chunks
+        ))
+        .load::<Owner>(conn)
+        .await?;
+        let mut hashes = Vec::new();
+        let mut unknown = 0;
+        for owner in owners {
+            match owner.hash {
+                Some(hash) => hashes.push(hash),
+                None => unknown += owner.values as u64,
+            }
+        }
+        Ok((hashes, unknown))
+    }
+
+    async fn shrink_rounds(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+        toast: &Toast,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        let Toast { name, window, .. } = toast;
+        let window = *window;
+        let mut state = State {
+            progress: CompressBlocksProgress {
+                compression: req.compression,
+                ..Default::default()
+            },
+            retry: Vec::new(),
+            // We only run VACUUM at the end of each round, and the table
+            // grows by at most what one round moves
+            vacuum_every: shrink_window_pages(window, toast.page, u64::MAX) * toast.page,
+            since_vacuum: 0,
+            rows_since_vacuum: 0,
+            counts_dead_rows: self.counts_dead_rows(conn, reporter).await?,
+            first_write: None,
+            max_wal_backlog: req.max_wal_backlog,
+        };
+        let mut pace = Pace::new(req.max_wal_rate);
+        let mut report = ShrinkBlocksReport {
+            toast_before: self.relation_size(conn, name).await?,
+            ..Default::default()
+        };
+        reporter.message(&format!(
+            "shrinking {name} of {} from {} MB, moving the blocks in the last {} MB at a time",
+            self.blocks,
+            report.toast_before / MB,
+            window / MB
+        ));
+
+        self.map_chunks(conn).await?;
+        let mut smallest = report.toast_before;
+        let mut stalled = 0;
+        let mut unknown = 0;
+        loop {
+            let size = self.relation_size(conn, name).await?;
+            report.live = self.live_size(conn).await?;
+            if size as f64 <= report.live as f64 * SHRINK_TARGET {
+                report.done = true;
+                break;
+            }
+            if stalled >= MAX_ROUNDS_WITHOUT_PROGRESS {
+                reporter.message(&format!(
+                    "stopped since {name} did not get smaller in the last {stalled} rounds; \
+                     it takes up {} MB for {} MB of blocks. Old rows that VACUUM could not \
+                     remove or blocks written at its end while we worked keep it from \
+                     shrinking; {unknown} values at its end belonged to blocks written after \
+                     we looked",
+                    size / MB,
+                    report.live / MB
+                ));
+                break;
+            }
+            report.rounds += 1;
+            // A round that did not help may have missed blocks written since
+            // we looked
+            if stalled > 0 {
+                self.map_chunks(conn).await?;
+            }
+            unknown = self
+                .shrink_round(conn, reporter, &mut pace, &mut state, toast, stalled > 0)
+                .await?;
+            if let Some(held) = self.vacuum(conn, reporter, &pace, &mut state, true).await? {
+                return Err(anyhow!(
+                    "{held}. Stopped, since moving more blocks would only grow the table; \
+                     running the command again once that is resolved shrinks it further"
+                )
+                .into());
+            }
+
+            let after = self.relation_size(conn, name).await?;
+            if after < smallest {
+                smallest = after;
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            reporter.message(&format!(
+                "after round {}, {name} takes up {} MB; moved {} blocks and wrote {} MB of WAL \
+                 so far",
+                report.rounds,
+                after / MB,
+                state.progress.blocks,
+                state.progress.wal_bytes / MB
+            ));
+        }
+        report.toast_after = self.relation_size(conn, name).await?;
+        report.blocks = state.progress.blocks;
+        report.wal_bytes = state.progress.wal_bytes;
+        Ok(report)
+    }
+
+    /// Move the blocks whose data is in the last `window` bytes of the TOAST
+    /// table. Return how many values there belong to blocks we do not know
+    async fn shrink_round(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pace: &mut Pace,
+        state: &mut State,
+        toast: &Toast,
+        mut mapped: bool,
+    ) -> Result<u64, StoreError> {
+        let Toast { name, page, window } = toast;
+        let pages = self.relation_size(conn, name).await? / page;
+        let mut first = pages.saturating_sub(shrink_window_pages(*window, *page, pages));
+        let slice = (SHRINK_SLICE / page).max(1);
+        let mut moved: HashSet<Vec<u8>> = HashSet::new();
+        let mut unknown = 0;
+        let mut last_report = Instant::now();
+        while first < pages {
+            let end = (first + slice).min(pages);
+            let (mut hashes, mut strangers) = self.owners(conn, name, first, end).await?;
+            if strangers > 0 && !mapped {
+                self.map_chunks(conn).await?;
+                mapped = true;
+                (hashes, strangers) = self.owners(conn, name, first, end).await?;
+            }
+            unknown += strangers;
+            // Blocks we moved this round may have landed in a later slice
+            hashes.retain(|hash| !moved.contains(hash));
+
+            let mut start = 0;
+            while start < hashes.len() {
+                let end = (start + pace.batch_size().max(1) as usize).min(hashes.len());
+                let batch = &hashes[start..end];
+                self.wait_until_clear(conn, reporter, state).await?;
+                let done = self
+                    .rewrite(
+                        conn,
+                        state.progress.compression,
+                        Pass::Shrink,
+                        reporter,
+                        &Batch::Hashes(batch),
+                        state,
+                    )
+                    .await?;
+                moved.extend(batch.iter().cloned());
+                start = end;
+                tokio::time::sleep(pace.adapt(done.elapsed, done.wal_bytes)).await;
+                if last_report.elapsed() >= SHRINK_REPORT_INTERVAL {
+                    reporter.message(&format!(
+                        "moved {} blocks and wrote {} MB of WAL so far",
+                        state.progress.blocks,
+                        state.progress.wal_bytes / MB
+                    ));
+                    last_report = Instant::now();
+                }
+            }
+            first = end;
+        }
+        Ok(unknown)
+    }
+
     async fn run_locked(
         &self,
         conn: &mut AsyncPgConnection,
@@ -821,7 +1422,14 @@ impl BlocksCompressor {
 
             let batch = Batch::Numbers { first, last };
             let done = self
-                .rewrite(conn, req.compression, reporter, &batch, &mut state)
+                .rewrite(
+                    conn,
+                    req.compression,
+                    Pass::Run,
+                    reporter,
+                    &batch,
+                    &mut state,
+                )
                 .await?;
             state.progress.next_block = last + 1;
             reporter.progress(&state.progress);
@@ -932,17 +1540,7 @@ impl BlocksCompressor {
         if let Some(bytes) = req.vacuum_every {
             return Ok(bytes.max(1));
         }
-        let index = number(
-            conn,
-            format!(
-                "select coalesce(sum(pg_relation_size(i.indexrelid)), 0)::int8 as number
-                   from pg_class c join pg_index i on i.indrelid = c.reltoastrelid
-                  where c.oid = '{}'::regclass",
-                self.blocks
-            ),
-        )
-        .await?;
-        Ok((index.unwrap_or(0) as u64).max(MIN_VACUUM_EVERY))
+        Ok(self.toast_index_size(conn).await?.max(MIN_VACUUM_EVERY))
     }
 
     async fn vacuum_if_due(
@@ -1639,12 +2237,13 @@ impl BlocksCompressor {
         conn: &mut AsyncPgConnection,
         batch: &Batch<'_>,
         compression: BlockCompression,
+        pass: Pass,
     ) -> Result<Vec<BlockRow>, StoreError> {
         // Compressing a block replaces `data_zstd`, and we therefore only
-        // need it to uncompress blocks
-        let data_zstd = match compression {
-            BlockCompression::Zstd(_) => "null::bytea",
-            BlockCompression::None => ZSTD,
+        // need it to uncompress blocks or to move them
+        let data_zstd = match (compression, pass) {
+            (BlockCompression::Zstd(_), Pass::Run) => "null::bytea",
+            _ => ZSTD,
         };
         let select = format!(
             "select hash, number, xmin::text as xmin, data, {data_zstd} as data_zstd,
@@ -1676,6 +2275,7 @@ impl BlocksCompressor {
         &self,
         conn: &mut AsyncPgConnection,
         compression: BlockCompression,
+        pass: Pass,
         reporter: &mut dyn CompressBlocksReporter,
         batch: &Batch<'_>,
         state: &mut State,
@@ -1683,7 +2283,7 @@ impl BlocksCompressor {
         let start = Instant::now();
         let wal_start = self.wal_lsn(conn).await?;
 
-        let rows = self.read(conn, batch, compression).await?;
+        let rows = self.read(conn, batch, compression, pass).await?;
         if let Batch::Numbers { first, last } = batch {
             reporter
                 .reached(CompressBlocksStep::Read {
@@ -1698,18 +2298,28 @@ impl BlocksCompressor {
             Batch::Numbers { .. } => rows.iter().map(|row| row.hash.clone()).collect(),
             Batch::Hashes(hashes) => hashes.iter().cloned().collect(),
         };
-        let (rewrites, failed) = Self::plan(rows, compression, reporter).await?;
+        let (rewrites, failed) = Self::plan(rows, compression, pass, reporter).await?;
         let next_block = match batch {
             Batch::Numbers { last, .. } => Some(last + 1),
             Batch::Hashes(_) => None,
         };
 
         let mut done = self
-            .write(conn, rewrites, failed, next_block, &state.retry, &tried)
+            .write(
+                conn,
+                rewrites,
+                failed,
+                pass,
+                next_block,
+                &state.retry,
+                &tried,
+            )
             .await?;
         done.elapsed = start.elapsed();
         done.wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
-        state.retry = std::mem::take(&mut done.retry);
+        if pass == Pass::Run {
+            state.retry = std::mem::take(&mut done.retry);
+        }
         let progress = &mut state.progress;
         progress.retry = state.retry.len();
         progress.blocks += done.blocks;
@@ -1730,6 +2340,7 @@ impl BlocksCompressor {
     async fn plan(
         rows: Vec<BlockRow>,
         compression: BlockCompression,
+        pass: Pass,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(Vec<Rewrite>, usize), StoreError> {
         let (rewrites, problems) = graph::spawn_blocking_allow_panic(move || {
@@ -1737,7 +2348,11 @@ impl BlocksCompressor {
             let mut problems = Vec::new();
             for row in rows {
                 let number = row.number;
-                match row.rewrite(compression) {
+                let rewrite = match pass {
+                    Pass::Run => row.rewrite(compression),
+                    Pass::Shrink => row.relocate(compression),
+                };
+                match rewrite {
                     Ok(Some(rewrite)) => rewrites.push(rewrite),
                     Ok(None) => {}
                     Err(e) => problems.push(format!("left block {number} as it was: {e:#}")),
@@ -1754,13 +2369,14 @@ impl BlocksCompressor {
     }
 
     /// Write `rewrites` in one short transaction without waiting for row locks,
-    /// changing only rows nobody changed since we read them. Rows we could not
-    /// write are tried again; the blocks in `tried` leave the list `retry`
+    /// changing only rows nobody changed since we read them. A run tries rows
+    /// we could not write again; the blocks in `tried` leave the list `retry`
     async fn write(
         &self,
         conn: &mut AsyncPgConnection,
         rewrites: Vec<Rewrite>,
         failed: usize,
+        pass: Pass,
         next_block: Option<i64>,
         retry: &[Vec<u8>],
         tried: &HashSet<Vec<u8>>,
@@ -1773,14 +2389,38 @@ impl BlocksCompressor {
             xmin: String,
         }
 
+        /// What we stored. `returning` would show what we wrote before
+        /// Postgres compressed it or moved it into the TOAST table
         #[derive(QueryableByName)]
-        struct Updated {
+        struct Stored {
             #[diesel(sql_type = Bytea)]
             hash: Vec<u8>,
             #[diesel(sql_type = BigInt)]
             size: i64,
+            /// Where the data of the block now is in the TOAST table
+            #[diesel(sql_type = Nullable<BigInt>)]
+            data_chunk: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            data_size: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            zstd_chunk: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            zstd_size: Option<i64>,
         }
 
+        // Only Postgres 17 and later can tell, and only shrinking needs it
+        let chunks = match pass {
+            Pass::Run => {
+                "null::int8 as data_chunk, null::int8 as data_size,
+                 null::int8 as zstd_chunk, null::int8 as zstd_size"
+            }
+            Pass::Shrink => {
+                "pg_column_toast_chunk_id(data)::int8 as data_chunk,
+                 pg_column_size(data)::int8 as data_size,
+                 pg_column_toast_chunk_id(data_zstd)::int8 as zstd_chunk,
+                 pg_column_size(data_zstd)::int8 as zstd_size"
+            }
+        };
         conn.transaction::<_, StoreError, _>(async |conn| {
             let hashes: Vec<&[u8]> = rewrites.iter().map(|r| r.hash.as_slice()).collect();
             let locked: HashSet<Vec<u8>> = if hashes.is_empty() {
@@ -1841,26 +2481,50 @@ impl BlocksCompressor {
             done.xid = <[Written]>::first(&updated).map(|row| row.xmin.clone());
             // `returning` shows the new values before Postgres compresses
             // them or moves them out of line, so read their size afterwards
-            let updated: Vec<Vec<u8>> = updated.into_iter().map(|row| row.hash).collect();
-            let updated = if updated.is_empty() {
+            let written: Vec<&[u8]> = updated.iter().map(|row| row.hash.as_slice()).collect();
+            let stored = if written.is_empty() {
                 Vec::new()
             } else {
                 sql_query(format!(
                     "select hash,
                             (pg_column_size(data)
-                             + coalesce(pg_column_size({ZSTD}), 0))::int8 as size
+                             + coalesce(pg_column_size({ZSTD}), 0))::int8 as size,
+                            {chunks}
                        from {} where hash = any($1)",
                     self.blocks
                 ))
-                .bind::<Array<Bytea>, _>(&updated)
-                .load::<Updated>(conn)
+                .bind::<Array<Bytea>, _>(&written)
+                .load::<Stored>(conn)
                 .await?
             };
-            for row in updated {
+            for row in &updated {
                 not_written.remove(&row.hash);
                 done.blocks += 1;
                 done.old_bytes += old_sizes.get(&row.hash).copied().unwrap_or(0);
-                done.new_bytes += row.size as u64;
+            }
+            done.new_bytes = stored.iter().map(|row| row.size as u64).sum();
+
+            if pass == Pass::Shrink {
+                // Blocks we could not move stay where they are until the
+                // next round finds them again
+                let mut ids = Vec::new();
+                let mut owners = Vec::new();
+                let mut sizes = Vec::new();
+                for row in &stored {
+                    for (id, size) in [
+                        (row.data_chunk, row.data_size),
+                        (row.zstd_chunk, row.zstd_size),
+                    ] {
+                        if let Some(id) = id {
+                            ids.push(id);
+                            owners.push(row.hash.as_slice());
+                            sizes.push(size.unwrap_or(0));
+                        }
+                    }
+                }
+                self.record_chunks(conn, &written, &ids, &owners, &sizes)
+                    .await?;
+                return Ok(done);
             }
 
             // Blocks that were deleted since we read them need no retry
@@ -1935,7 +2599,7 @@ impl BlocksCompressor {
                 self.wait_until_clear(conn, reporter, state).await?;
                 let batch = Batch::Hashes(hashes);
                 let done = self
-                    .rewrite(conn, req.compression, reporter, &batch, state)
+                    .rewrite(conn, req.compression, Pass::Run, reporter, &batch, state)
                     .await?;
                 reporter.progress(&state.progress);
                 tokio::time::sleep(pace.pause(done.elapsed, done.wal_bytes)).await;
@@ -2042,6 +2706,59 @@ mod tests {
             .unwrap_err();
         row(placeholder, None)
             .rewrite(BlockCompression::None)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn relocate_blocks() {
+        let block = json!({ "block": { "timestamp": "0x1" }, "transaction_receipts": [] });
+        let (placeholder, bytes) = BlockCompression::Zstd(1).encode(&block).unwrap().unwrap();
+        let relocate = |data: &json::Value, data_zstd: Option<&Vec<u8>>, compression| {
+            let rewrite = row(data.clone(), data_zstd.cloned())
+                .relocate(compression)
+                .unwrap()
+                .expect("every block moves");
+            assert_eq!(("7", 100), (rewrite.xmin.as_str(), rewrite.old_size));
+            (rewrite.data, rewrite.data_zstd)
+        };
+
+        // Compressed blocks keep their bytes, even with another level
+        let zstd = BlockCompression::Zstd(9);
+        assert_eq!(
+            (None, Some(bytes.clone())),
+            relocate(&placeholder, Some(&bytes), zstd)
+        );
+        // Uncompressed blocks are compressed, and outdated compressed data
+        // replaced
+        for data_zstd in [None, Some(&vec![1, 2, 3])] {
+            let (data, data_zstd) = relocate(&block, data_zstd, zstd);
+            assert!(is_placeholder(data.as_ref().unwrap()));
+            assert_eq!(block, uncompress(data_zstd.as_ref().unwrap()));
+        }
+        // Blocks that can not be compressed move as they are
+        let plain = json!({ "block": { "number": "0x1" } });
+        assert_eq!((Some(plain.clone()), None), relocate(&plain, None, zstd));
+
+        // Without compression, compressed blocks are uncompressed, and
+        // uncompressed blocks move as they are
+        let none = BlockCompression::None;
+        assert_eq!(
+            (Some(block.clone()), None),
+            relocate(&placeholder, Some(&bytes), none)
+        );
+        assert_eq!(
+            (Some(block.clone()), None),
+            relocate(&block, Some(&vec![1, 2, 3]), none)
+        );
+
+        // Damaged blocks are left as they are
+        for compression in [zstd, none] {
+            row(placeholder.clone(), None)
+                .relocate(compression)
+                .unwrap_err();
+        }
+        row(placeholder, Some(vec![1, 2, 3]))
+            .relocate(none)
             .unwrap_err();
     }
 
@@ -2157,6 +2874,19 @@ mod tests {
             assert_eq!(None, end(name), "{name}");
         }
         assert_eq!(None, wal_file_end("000000010000000000000003", 0));
+    }
+
+    #[test]
+    fn shrink_windows_let_vacuum_truncate() {
+        const PAGE: u64 = 8192;
+
+        // Large tables use the window we were given
+        assert_eq!(32768, shrink_window_pages(256 << 20, PAGE, 10_000_000));
+        // VACUUM truncates small tables once a 16th of them is empty, and
+        // others once 1,000 pages are
+        assert_eq!(2 * 312, shrink_window_pages(1 << 20, PAGE, 5000));
+        assert_eq!(2000, shrink_window_pages(1 << 20, PAGE, 1_000_000));
+        assert_eq!(1, shrink_window_pages(0, PAGE, 0));
     }
 
     #[test]

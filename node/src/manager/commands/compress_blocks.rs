@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use graph::prelude::anyhow::Error;
 use graph_store_postgres::{
     BlockCompression, ChainStore, CompressBlocksProgress, CompressBlocksReporter,
-    CompressBlocksRequest, CompressBlocksStatus,
+    CompressBlocksRequest, CompressBlocksStatus, ShrinkBlocksRequest,
 };
 
 const MB: u64 = 1_000_000;
@@ -89,6 +89,41 @@ pub async fn run(
         "stored the blocks for {} with {}",
         chain_store.chain, progress.compression
     );
+    Ok(())
+}
+
+pub async fn shrink(
+    chain_store: Arc<ChainStore>,
+    compression: BlockCompression,
+    max_rate: u64,
+    max_wal_backlog: u64,
+) -> Result<(), Error> {
+    let req = ShrinkBlocksRequest {
+        compression,
+        max_wal_rate: max_rate * MB,
+        max_wal_backlog: max_wal_backlog * GB,
+        window: None,
+    };
+    let report = chain_store
+        .shrink_blocks(&req, &mut Reporter::new())
+        .await?;
+    println!(
+        "the TOAST table of the blocks for {} went from {} MB to {} MB in {} rounds that moved \
+         {} blocks and wrote {} MB of WAL; it holds {} MB of blocks",
+        chain_store.chain,
+        report.toast_before / MB,
+        report.toast_after / MB,
+        report.rounds,
+        report.blocks,
+        report.wal_bytes / MB,
+        report.live / MB
+    );
+    if !report.done {
+        println!(
+            "it stopped shrinking before it got close to the size of the blocks in it; \
+             the messages above say what got in the way"
+        );
+    }
     Ok(())
 }
 

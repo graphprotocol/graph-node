@@ -65,7 +65,7 @@ pub use self::chain_head_listener::ChainHeadUpdateListener;
 pub use self::chain_store::{ChainStore, ChainStoreMetrics, Storage};
 pub use self::compress_blocks::{
     CompressBlocksPause, CompressBlocksProgress, CompressBlocksReporter, CompressBlocksRequest,
-    CompressBlocksStatus, CompressBlocksStep,
+    CompressBlocksStatus, CompressBlocksStep, ShrinkBlocksReport, ShrinkBlocksRequest,
 };
 pub use self::detail::DeploymentDetail;
 pub use self::jobs::register as register_jobs;
