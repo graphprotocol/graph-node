@@ -28,8 +28,8 @@ use graph_node::{
     MetricsContext, manager::deployment::DeploymentSearch, store_builder::StoreBuilder,
 };
 use graph_store_postgres::{
-    BlockStore, ChainStore, ConnectionPool, NotificationSender, PRIMARY_SHARD, PoolCoordinator,
-    Shard, Store, SubgraphStore, SubscriptionManager,
+    BlockCompression, BlockStore, ChainStore, ConnectionPool, NotificationSender, PRIMARY_SHARD,
+    PoolCoordinator, Shard, Store, SubgraphStore, SubscriptionManager,
 };
 use itertools::Itertools;
 use lazy_static::lazy_static;
@@ -555,6 +555,18 @@ pub enum ChainCommand {
         force: bool,
     },
 
+    /// Compress blocks that are already in the block cache
+    ///
+    /// This can be run while the chain is in use. All nodes must be able to
+    /// read compressed blocks
+    CompressBlocks {
+        /// Chain name (must be an existing chain, see 'chain list')
+        #[clap(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        chain_name: String,
+        #[clap(subcommand)]
+        method: CompressBlocksCommand,
+    },
+
     /// Update the genesis block hash for a chain
     UpdateGenesis {
         #[clap(long, short)]
@@ -596,6 +608,23 @@ pub enum ChainCommand {
         /// The block number to ingest
         number: BlockNumber,
     },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CompressBlocksCommand {
+    /// Rewrite the blocks with the given compression, or continue a run that
+    /// did not finish
+    Run {
+        /// How to store the blocks, see 'block_compression' in config.md;
+        /// 'none' uncompresses blocks
+        #[clap(long, default_value = "zstd:1")]
+        compression: BlockCompression,
+        /// How many MB of WAL to write per second at most
+        #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
+        max_rate: u64,
+    },
+    /// Show how far the last run got
+    Status,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -1537,6 +1566,18 @@ async fn main() -> anyhow::Result<()> {
                             )
                             .await
                         }
+                    }
+                }
+                CompressBlocks { chain_name, method } => {
+                    use CompressBlocksCommand::*;
+                    use commands::compress_blocks::{run, status};
+                    let chain_store = ctx.chain_store(&chain_name).await?;
+                    match method {
+                        Run {
+                            compression,
+                            max_rate,
+                        } => run(chain_store, compression, max_rate).await,
+                        Status => status(chain_store).await,
                     }
                 }
                 Truncate { chain_name, force } => {

@@ -11,6 +11,9 @@
 //! We use the following 2x 32-bit locks
 //!   * 1, n: to lock copying of the deployment with id n in the destination shard
 //!   * 2, n: to lock the deployment with id n to make sure only one write happens to it
+//!   * 4, n: to lock the blocks table in the namespace `chain{n}` while compressing its blocks
+
+use std::fmt::Display;
 
 use diesel::sql_query;
 use diesel::sql_types::Bool;
@@ -34,7 +37,7 @@ impl Scope {
     async fn try_lock(
         &self,
         conn: &mut AsyncPgConnection,
-        id: DeploymentId,
+        id: impl Display,
     ) -> Result<bool, StoreError> {
         #[derive(QueryableByName)]
         struct Locked {
@@ -66,7 +69,7 @@ impl Scope {
     async fn unlock(
         &self,
         conn: &mut AsyncPgConnection,
-        id: DeploymentId,
+        id: impl Display,
     ) -> Result<(), StoreError> {
         sql_query(format!("select pg_advisory_unlock({}, {id})", self.id))
             .execute(conn)
@@ -79,6 +82,7 @@ impl Scope {
 const COPY: Scope = Scope { id: 1 };
 const WRITE: Scope = Scope { id: 2 };
 const PRUNE: Scope = Scope { id: 3 };
+const COMPRESS: Scope = Scope { id: 4 };
 
 /// Block until we can get the migration lock, then run `f` and unlock when
 /// it is done. This is used to make sure that only one node runs setup at a
@@ -158,6 +162,22 @@ pub(crate) async fn try_lock_pruning(
     site: &Site,
 ) -> Result<bool, StoreError> {
     PRUNE.try_lock(conn, site.id).await
+}
+
+/// Try to take the lock used to prevent two processes from compressing blocks
+/// in the namespace `chain{id}` at the same time
+pub(crate) async fn try_lock_compressing(
+    conn: &mut AsyncPgConnection,
+    id: i32,
+) -> Result<bool, StoreError> {
+    COMPRESS.try_lock(conn, id).await
+}
+
+pub(crate) async fn unlock_compressing(
+    conn: &mut AsyncPgConnection,
+    id: i32,
+) -> Result<(), StoreError> {
+    COMPRESS.unlock(conn, id).await
 }
 
 pub(crate) async fn unlock_pruning(

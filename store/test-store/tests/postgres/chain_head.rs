@@ -7,13 +7,14 @@ use graph::data::store::ethereum::call;
 use graph::data::store::scalar::Bytes;
 use graph::env::ENV_VARS;
 use graph::futures03::executor;
+use graph::futures03::future::{BoxFuture, FutureExt as _};
 use graph::prelude::alloy::primitives::{Address, B256};
 use std::future::Future;
 use std::sync::Arc;
 
 use graph::cheap_clone::CheapClone;
 use graph::prelude::alloy;
-use graph::prelude::{BlockNumber, MetricsRegistry, QueryStoreManager, QueryTarget};
+use graph::prelude::{BlockNumber, MetricsRegistry, QueryStoreManager, QueryTarget, StoreError};
 use graph::prelude::{anyhow::Error, anyhow::anyhow};
 use graph::{components::store::BlockStore as _, prelude::DeploymentHash};
 use graph::{
@@ -21,14 +22,17 @@ use graph::{
     prelude::EthereumCallCache as _,
 };
 use graph_store_postgres::Store as DieselStore;
-use graph_store_postgres::{BlockCompression, ChainStoreMetrics};
+use graph_store_postgres::{
+    BlockCompression, ChainStoreMetrics, CompressBlocksPause, CompressBlocksProgress,
+    CompressBlocksReporter, CompressBlocksRequest, CompressBlocksStatus, CompressBlocksStep,
+};
 use graph_store_postgres::{ChainStore as DieselChainStore, layout_for_tests::FAKE_NETWORK_SHARED};
 
 use test_store::block_store::{
     BLOCK_FIVE, BLOCK_FIVE_AFTER_SKIP, BLOCK_FOUR, BLOCK_FOUR_SKIPPED_2_AND_3, BLOCK_ONE,
     BLOCK_ONE_NO_PARENT, BLOCK_ONE_SIBLING, BLOCK_THREE, BLOCK_THREE_NO_PARENT,
-    BLOCK_THREE_TIMESTAMP, BLOCK_THREE_TIMESTAMP_FIREHOSE, BLOCK_TWO, BLOCK_TWO_NO_PARENT,
-    FakeBlock, FakeBlockList, GENESIS_BLOCK, NO_PARENT,
+    BLOCK_THREE_NO_TIMESTAMP, BLOCK_THREE_TIMESTAMP, BLOCK_THREE_TIMESTAMP_FIREHOSE, BLOCK_TWO,
+    BLOCK_TWO_NO_PARENT, FakeBlock, FakeBlockList, GENESIS_BLOCK, NO_PARENT,
 };
 use test_store::*;
 
@@ -702,6 +706,196 @@ async fn restore_column(store: &DieselChainStore, namespace: &str) {
     .await;
 }
 
+/// What a test does when a run reaches a step
+type StepHook =
+    Box<dyn FnMut(CompressBlocksStep) -> BoxFuture<'static, Result<(), StoreError>> + Send>;
+
+/// A reporter that remembers what happened, turns pauses into errors unless
+/// told otherwise, and lets a test change the database during a run
+#[derive(Default)]
+struct TestReporter {
+    messages: Vec<String>,
+    pauses: Vec<CompressBlocksPause>,
+    steps: Vec<CompressBlocksStep>,
+    allow_pauses: bool,
+    hook: Option<StepHook>,
+}
+
+impl TestReporter {
+    fn with_hook(
+        hook: impl FnMut(CompressBlocksStep) -> BoxFuture<'static, Result<(), StoreError>>
+        + Send
+        + 'static,
+    ) -> Self {
+        TestReporter {
+            hook: Some(Box::new(hook)),
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CompressBlocksReporter for TestReporter {
+    fn message(&mut self, msg: &str) {
+        self.messages.push(msg.to_string());
+    }
+
+    fn progress(&mut self, _: &CompressBlocksProgress) {}
+
+    fn paused(&mut self, pause: &CompressBlocksPause) -> Result<(), StoreError> {
+        self.pauses.push(pause.clone());
+        if self.allow_pauses {
+            Ok(())
+        } else {
+            Err(anyhow!("paused: {pause}").into())
+        }
+    }
+
+    async fn reached(&mut self, step: CompressBlocksStep) -> Result<(), StoreError> {
+        self.steps.push(step);
+        match self.hook.as_mut() {
+            Some(hook) => hook(step).await,
+            None => Ok(()),
+        }
+    }
+}
+
+fn compress_request(compression: BlockCompression) -> CompressBlocksRequest {
+    CompressBlocksRequest {
+        compression,
+        max_wal_rate: 1_000_000_000_000,
+    }
+}
+
+async fn compress_blocks(
+    store: &DieselChainStore,
+    compression: BlockCompression,
+) -> Result<CompressBlocksProgress, StoreError> {
+    store
+        .compress_blocks(&compress_request(compression), &mut TestReporter::default())
+        .await
+}
+
+/// Forget earlier runs so that the next run starts with the first block
+async fn reset_compress_blocks(store: &DieselChainStore, namespace: &str) {
+    execute(
+        store,
+        format!("drop table if exists {namespace}.compress_blocks_progress"),
+    )
+    .await;
+}
+
+/// Read blocks through a chain store that has nothing cached in memory
+async fn read_stored_blocks(store: &DieselChainStore, blocks: &[&FakeBlock]) -> Vec<String> {
+    let store = compressing_store(store, BlockCompression::None);
+    let hashes = blocks.iter().map(|block| block.block_hash()).collect();
+    let mut blocks: Vec<_> = store
+        .blocks(hashes)
+        .await
+        .unwrap()
+        .iter()
+        .map(|block| format!("{block:?}"))
+        .collect();
+    blocks.sort();
+    blocks
+}
+
+fn uncompress(data_zstd: Option<&Vec<u8>>) -> serde_json::Value {
+    let bytes = zstd::stream::decode_all(data_zstd.expect("the block is compressed").as_slice());
+    serde_json::from_slice(&bytes.unwrap()).unwrap()
+}
+
+#[derive(diesel::QueryableByName)]
+struct Name {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    name: String,
+}
+
+async fn names(store: &DieselChainStore, query: String) -> Vec<String> {
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    diesel::sql_query(query)
+        .load::<Name>(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|name| name.name)
+        .collect()
+}
+
+/// The tables and views in `namespace`
+async fn tables(store: &DieselChainStore, namespace: &str) -> Vec<String> {
+    names(
+        store,
+        format!(
+            "select relname::text as name from pg_class
+              where relnamespace = '{namespace}'::regnamespace
+                and relkind in ('r', 'p', 'v', 'm', 'f')
+              order by relname"
+        ),
+    )
+    .await
+}
+
+/// The file in which the blocks table is stored
+async fn blocks_file(store: &DieselChainStore, namespace: &str) -> Vec<String> {
+    names(
+        store,
+        format!("select pg_relation_filepath('{namespace}.blocks') as name"),
+    )
+    .await
+}
+
+/// The `xmin` of the blocks with a number below `number`
+async fn xmins(store: &DieselChainStore, namespace: &str, number: i64) -> Vec<String> {
+    names(
+        store,
+        format!(
+            "select xmin::text as name from {namespace}.blocks
+              where number < {number} order by number"
+        ),
+    )
+    .await
+}
+
+async fn count_compressed(store: &DieselChainStore, namespace: &str) -> usize {
+    names(
+        store,
+        format!(
+            "select hash::text as name from {namespace}.blocks
+              where data ? '__zstd' and data_zstd is not null"
+        ),
+    )
+    .await
+    .len()
+}
+
+/// Add `count` copies of `BLOCK_ONE` with numbers from `first` on, each with
+/// its own hash and about `pad` bytes of hex digits in `extraData`
+async fn add_blocks(store: &DieselChainStore, namespace: &str, first: i64, count: i64, pad: i64) {
+    use diesel::sql_types::{BigInt, Jsonb};
+
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    diesel::sql_query(format!(
+        "insert into {namespace}.blocks(hash, number, parent_hash, data)
+         select decode(lpad(to_hex(n), 64, '0'), 'hex'), n,
+                decode(lpad(to_hex(n - 1), 64, '0'), 'hex'),
+                jsonb_set(jsonb_set(jsonb_set($1,
+                  '{{block,hash}}', to_jsonb('0x' || lpad(to_hex(n), 64, '0'))),
+                  '{{block,number}}', to_jsonb('0x' || to_hex(n))),
+                  '{{block,extraData}}', to_jsonb('0x' || coalesce(
+                    (select string_agg(md5(n || '-' || i), '')
+                       from generate_series(1, $4) i), '')))
+           from generate_series($2, $2 + $3 - 1) n"
+    ))
+    .bind::<Jsonb, _>(BLOCK_ONE.data().unwrap())
+    .bind::<BigInt, _>(first)
+    .bind::<BigInt, _>(count)
+    .bind::<BigInt, _>(pad / 32)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
 /// Return the storage type of the column for compressed blocks if it exists
 async fn column_storage(store: &DieselChainStore, namespace: &str) -> Option<String> {
     use diesel::OptionalExtension as _;
@@ -1168,6 +1362,304 @@ fn store_blocks_uncompressed_while_column_is_missing() {
             Some(BLOCK_THREE_TIMESTAMP.hash.clone()),
             read_block(&store, &BLOCK_THREE_TIMESTAMP).await
         );
+    })
+}
+
+#[test]
+fn compress_blocks_in_place() {
+    let chain = vec![
+        &*GENESIS_BLOCK,
+        &*BLOCK_ONE,
+        &*BLOCK_TWO,
+        &*BLOCK_THREE_NO_TIMESTAMP,
+        &*BLOCK_FOUR,
+    ];
+    run_test_async(chain.clone(), move |store, _, _| {
+        let chain = chain.clone();
+        async move {
+            let Some(nsp) = private_namespace(&store).await else {
+                compress_blocks(&store, BlockCompression::Zstd(1))
+                    .await
+                    .unwrap_err();
+                return;
+            };
+            reset_compress_blocks(&store, &nsp).await;
+            let compressible = [&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO, &*BLOCK_FOUR];
+            let mut stored = Vec::new();
+            for block in compressible {
+                stored.push(raw_block(&store, &nsp, block).await.data);
+            }
+            let read = read_stored_blocks(&store, &chain).await;
+            let tables_before = tables(&store, &nsp).await;
+            let file = blocks_file(&store, &nsp).await;
+
+            let progress = compress_blocks(&store, BlockCompression::Zstd(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                (4, 0, 0),
+                (progress.blocks, progress.retry, progress.skipped)
+            );
+            for (block, data) in compressible.into_iter().zip(stored) {
+                let raw = raw_block(&store, &nsp, block).await;
+                assert!(raw.is_compressed(), "{} is not compressed", block.number);
+                assert_eq!(data, uncompress(raw.data_zstd.as_ref()));
+            }
+            let raw = raw_block(&store, &nsp, &BLOCK_THREE_NO_TIMESTAMP).await;
+            assert_eq!(BLOCK_THREE_NO_TIMESTAMP.data().unwrap(), raw.data);
+            assert_eq!(None, raw.data_zstd);
+            assert_eq!(read, read_stored_blocks(&store, &chain).await);
+
+            // The blocks stay where they are, and only the progress is new
+            let mut exp = tables_before;
+            exp.push("compress_blocks_progress".to_string());
+            exp.sort();
+            assert_eq!(exp, tables(&store, &nsp).await);
+            assert_eq!(file, blocks_file(&store, &nsp).await);
+            let CompressBlocksStatus::Finished(status) =
+                store.compress_blocks_status().await.unwrap()
+            else {
+                panic!("compressing blocks did not finish");
+            };
+            assert_eq!((5, 4), (status.next_block, status.last_block));
+
+            // Running again finds nothing to do
+            let progress = compress_blocks(&store, BlockCompression::Zstd(1))
+                .await
+                .unwrap();
+            assert_eq!(0, progress.blocks);
+            reset_compress_blocks(&store, &nsp).await;
+        }
+    })
+}
+
+#[test]
+fn keep_blocks_that_nodes_change() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // A node rewrites block 1 after we read it and before we write it
+        let node = store.cheap_clone();
+        let change = format!(
+            "update {nsp}.blocks
+                set data = jsonb_set(data, '{{block,extraData}}', '\"0x17\"')
+              where number = 1"
+        );
+        let mut changed = false;
+        let mut reporter = TestReporter::with_hook(move |step| {
+            let now = !changed
+                && matches!(step, CompressBlocksStep::Read { first, last }
+                                  if first <= 1 && 1 <= last);
+            changed |= now;
+            let (node, change) = (node.cheap_clone(), change.clone());
+            async move {
+                if now {
+                    execute(&node, change).await;
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let progress = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await
+            .unwrap();
+
+        // We left the block alone and compressed what the node wrote later
+        let retry = CompressBlocksStep::Retry {
+            attempt: 1,
+            blocks: 1,
+        };
+        assert!(reporter.steps.contains(&retry), "{:?}", reporter.steps);
+        assert_eq!((3, 0), (progress.blocks, progress.skipped));
+        let raw = raw_block(&store, &nsp, &BLOCK_ONE).await;
+        assert!(raw.is_compressed());
+        let block = uncompress(raw.data_zstd.as_ref());
+        assert_eq!("0x17", block["block"]["extraData"]);
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn retry_blocks_that_are_locked() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Another transaction locks block 2 until we try it again
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(&format!(
+                "begin; select 1 from {nsp}.blocks where number = 2 for update"
+            ))
+            .await
+            .unwrap();
+        let holder = Arc::new(tokio::sync::Mutex::new(Some(holder)));
+        let release = holder.clone();
+        let mut reporter = TestReporter::with_hook(move |step| {
+            let release = release.clone();
+            async move {
+                if let CompressBlocksStep::Retry { .. } = step
+                    && let Some(mut conn) = release.lock().await.take()
+                {
+                    conn.batch_execute("commit").await.unwrap();
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let res = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await;
+        if let Some(mut conn) = holder.lock().await.take() {
+            conn.batch_execute("rollback").await.unwrap();
+        }
+
+        let progress = res.unwrap();
+        let retry = CompressBlocksStep::Retry {
+            attempt: 1,
+            blocks: 1,
+        };
+        assert!(reporter.steps.contains(&retry), "{:?}", reporter.steps);
+        assert_eq!((3, 0), (progress.blocks, progress.skipped));
+        assert!(raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn uncompress_blocks() {
+    let chain = vec![
+        &*GENESIS_BLOCK,
+        &*BLOCK_ONE,
+        &*BLOCK_TWO,
+        &*BLOCK_THREE_NO_TIMESTAMP,
+        &*BLOCK_FOUR,
+    ];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let restored = [&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+        let mut stored = Vec::new();
+        for block in restored {
+            stored.push(raw_block(&store, &nsp, block).await.data);
+        }
+        let read = read_stored_blocks(&store, &restored).await;
+
+        compress_blocks(&store, BlockCompression::Zstd(1))
+            .await
+            .unwrap();
+        // Code that does not know about compression overwrote block 3, and
+        // block 4 is damaged
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data_zstd = '\\x0102' where number = 3"),
+        )
+        .await;
+        execute(
+            &store,
+            format!("update {nsp}.blocks set data_zstd = '\\xdead' where number = 4"),
+        )
+        .await;
+
+        let mut reporter = TestReporter::default();
+        let progress = store
+            .compress_blocks(&compress_request(BlockCompression::None), &mut reporter)
+            .await
+            .unwrap();
+        assert_eq!(BlockCompression::None, progress.compression);
+        assert_eq!(4, progress.blocks);
+        for (block, data) in restored.into_iter().zip(stored) {
+            let raw = raw_block(&store, &nsp, block).await;
+            assert_eq!((data, None), (raw.data, raw.data_zstd), "{}", block.number);
+        }
+        assert_eq!(read, read_stored_blocks(&store, &restored).await);
+        let raw = raw_block(&store, &nsp, &BLOCK_THREE_NO_TIMESTAMP).await;
+        assert_eq!(BLOCK_THREE_NO_TIMESTAMP.data().unwrap(), raw.data);
+        assert_eq!(None, raw.data_zstd);
+
+        // The damaged block stays as it is, and we hear about it
+        let raw = raw_block(&store, &nsp, &BLOCK_FOUR).await;
+        assert_eq!(Some(vec![0xde, 0xad]), raw.data_zstd);
+        assert!(
+            reporter
+                .messages
+                .iter()
+                .any(|msg| msg.contains("left block 4 as it was")),
+            "{:?}",
+            reporter.messages
+        );
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn resume_compressing_blocks() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 40, 0).await;
+        let req = compress_request(BlockCompression::Zstd(1));
+
+        // Stop after the first batch
+        let mut reporter = TestReporter::with_hook(|step| {
+            async move {
+                match step {
+                    CompressBlocksStep::Written { .. } => Err(anyhow!("stopped").into()),
+                    _ => Ok(()),
+                }
+            }
+            .boxed()
+        });
+        let err = store
+            .compress_blocks(&req, &mut reporter)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stopped"), "{err}");
+        let CompressBlocksStatus::Unfinished(status) =
+            store.compress_blocks_status().await.unwrap()
+        else {
+            panic!("compressing blocks did not stop");
+        };
+        assert_eq!((10, 139), (status.next_block, status.last_block));
+        assert_eq!(3, count_compressed(&store, &nsp).await);
+        let first_blocks = xmins(&store, &nsp, 10).await;
+
+        // Continuing starts where the first run stopped and compresses every
+        // other block once
+        let mut reporter = TestReporter::default();
+        let progress = store.compress_blocks(&req, &mut reporter).await.unwrap();
+        assert_eq!(40, progress.blocks);
+        assert!(
+            matches!(
+                reporter.steps[0],
+                CompressBlocksStep::Read { first: 100, .. }
+            ),
+            "{:?}",
+            reporter.steps
+        );
+        assert_eq!(43, count_compressed(&store, &nsp).await);
+        assert_eq!(first_blocks, xmins(&store, &nsp, 10).await);
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
     })
 }
 

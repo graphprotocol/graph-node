@@ -39,6 +39,10 @@ use graph::{ensure, internal_error};
 use self::recent_blocks_cache::RecentBlocksCache;
 use crate::AsyncPgConnection;
 use crate::block_compression::BlockCompression;
+use crate::compress_blocks::{
+    BlocksCompressor, CompressBlocksProgress, CompressBlocksReporter, CompressBlocksRequest,
+    CompressBlocksStatus,
+};
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{chain_head_listener::ChainHeadUpdateSender, pool::ConnectionPool};
 
@@ -3232,6 +3236,36 @@ impl ChainStore {
         let mut conn = self.pool.get_permitted().await?;
         self.storage.truncate_block_cache(&mut conn).await?;
         Ok(())
+    }
+
+    /// Return what we need for compressing the blocks that are already stored
+    async fn blocks_compressor(
+        &self,
+    ) -> Result<(BlocksCompressor, crate::pool::PermittedConnection), StoreError> {
+        if self.storage.is_shared() {
+            return Err(StoreError::from(anyhow!(
+                "can not compress blocks for {} since its storage is shared with other chains",
+                self.chain
+            )));
+        }
+        let conn = self.pool.get_permitted().await?;
+        Ok((BlocksCompressor::new(&self.storage.to_string()), conn))
+    }
+
+    /// Rewrite the blocks that are already stored so that they are stored
+    /// with `req.compression`
+    pub async fn compress_blocks(
+        &self,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let (compressor, mut conn) = self.blocks_compressor().await?;
+        compressor.run(&mut conn, req, reporter).await
+    }
+
+    pub async fn compress_blocks_status(&self) -> Result<CompressBlocksStatus, StoreError> {
+        let (compressor, mut conn) = self.blocks_compressor().await?;
+        compressor.status(&mut conn).await
     }
 
     async fn blocks_from_store(
