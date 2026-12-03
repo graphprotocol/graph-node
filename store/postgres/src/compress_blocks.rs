@@ -60,6 +60,9 @@ const PROGRESS_TABLE: &str = "public.compress_blocks_progress";
 
 /// How long to wait before checking whether a reason to pause went away
 const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often we try to add the column for compressed blocks, `PAUSE_INTERVAL`
+/// apart, before we give up
+const COLUMN_ATTEMPTS: usize = 6;
 
 pub struct CompressBlocksRequest {
     /// How to store the blocks. With `None`, compressed blocks are
@@ -114,8 +117,8 @@ pub enum CompressBlocksPause {
     ReplicaLag(Duration),
     /// Our VACUUM gave way to these sessions that waited for a lock
     VacuumGaveWay { table: String, waiters: Vec<String> },
-    /// We could not add the column for compressed blocks yet
-    NoColumn { table: String },
+    /// Adding the column for compressed blocks failed with `error`
+    NoColumn { table: String, error: String },
 }
 
 impl fmt::Display for CompressBlocksPause {
@@ -132,9 +135,10 @@ impl fmt::Display for CompressBlocksPause {
                  trying again once nobody waits",
                 waiters.join(", ")
             ),
-            CompressBlocksPause::NoColumn { table } => write!(
+            CompressBlocksPause::NoColumn { table, error } => write!(
                 f,
-                "could not add the column {ZSTD} to {table} yet; trying again later"
+                "could not add the column {ZSTD} to {table}: {error}; trying again in {}s",
+                PAUSE_INTERVAL.as_secs()
             ),
         }
     }
@@ -590,6 +594,25 @@ impl BlocksCompressor {
         res
     }
 
+    /// Run as `role` to see what users without some privileges get
+    #[cfg(debug_assertions)]
+    pub(crate) async fn run_as_for_tests(
+        &self,
+        conn: PermittedConnection,
+        role: &str,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let mut conn = CloseOnDrop(Some(conn));
+        conn.get()
+            .batch_execute(&format!("set role \"{role}\""))
+            .await?;
+        let res = self.run_on(conn.get(), req, reporter).await;
+        conn.get().batch_execute("reset role").await?;
+        conn.release();
+        res
+    }
+
     async fn run_on(
         &self,
         conn: &mut AsyncPgConnection,
@@ -620,6 +643,7 @@ impl BlocksCompressor {
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
         self.check_progress_table(conn).await?;
+        self.check_owner(conn).await?;
         if !self.storage.has_zstd_column(conn).await? {
             if req.compression == BlockCompression::None {
                 reporter.message(&format!("{} has no compressed blocks", self.blocks));
@@ -630,7 +654,6 @@ impl BlocksCompressor {
             }
             self.add_zstd_column(conn, reporter).await?;
         }
-        self.check_owner(conn).await?;
 
         let mut state = self.start(conn, req.compression, reporter).await?;
         state.vacuum_every = self.vacuum_every(conn, req).await?;
@@ -1064,18 +1087,28 @@ impl BlocksCompressor {
         Ok(())
     }
 
-    /// Add the column for compressed blocks the way nodes do, and wait while
-    /// that is not possible
+    /// Add the column for compressed blocks. A node might hold a lock that
+    /// keeps us from doing that for a moment, so try a few times
     async fn add_zstd_column(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(), StoreError> {
-        while !self.storage.prepare_compression(&self.logger, conn).await? {
+        let mut attempt = 1;
+        while let Err(e) = self.storage.add_zstd_column(conn).await {
+            if attempt >= COLUMN_ATTEMPTS {
+                return Err(anyhow!(
+                    "could not add the column {ZSTD} to {} in {attempt} attempts: {e:#}",
+                    self.blocks
+                )
+                .into());
+            }
             reporter.paused(&CompressBlocksPause::NoColumn {
                 table: self.blocks.clone(),
+                error: format!("{e:#}"),
             })?;
             tokio::time::sleep(PAUSE_INTERVAL).await;
+            attempt += 1;
         }
         reporter.message(&format!("{} has the column {ZSTD}", self.blocks));
         Ok(())

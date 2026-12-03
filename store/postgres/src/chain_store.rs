@@ -429,6 +429,25 @@ mod data {
             self.table.clone()
         }
 
+        /// Add the column for compressed blocks, but never wait long for the
+        /// lock, since all other queries on the table queue behind us
+        async fn add_zstd_column(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+            conn.transaction::<_, StoreError, _>(async |conn| {
+                conn.batch_execute(&format!(
+                    "set local lock_timeout = {timeout}; \
+                     alter table {qname} \
+                       add column if not exists {name} bytea, \
+                       alter column {name} set storage external",
+                    timeout = ZstdColumn::LOCK_TIMEOUT.as_millis(),
+                    qname = self.qname,
+                    name = ZstdColumn::NAME
+                ))
+                .await?;
+                Ok(())
+            })
+            .await
+        }
+
         fn hash(&self) -> DynColumn<Bytea> {
             self.table.column::<Bytea, _>("hash")
         }
@@ -1129,7 +1148,7 @@ mod data {
         /// Make it possible to store compressed blocks by adding the column for
         /// them. Return `false` if that does not work right now and blocks need
         /// to be stored uncompressed
-        pub(crate) async fn prepare_compression(
+        pub(super) async fn prepare_compression(
             &self,
             logger: &Logger,
             conn: &mut AsyncPgConnection,
@@ -1144,22 +1163,7 @@ mod data {
             if !column.start_attempt() {
                 return Ok(false);
             }
-            let res = conn
-                .transaction::<_, StoreError, _>(async |conn| {
-                    conn.batch_execute(&format!(
-                        "set local lock_timeout = {timeout}; \
-                         alter table {qname} \
-                           add column if not exists {name} bytea, \
-                           alter column {name} set storage external",
-                        timeout = ZstdColumn::LOCK_TIMEOUT.as_millis(),
-                        qname = blocks.qname,
-                        name = ZstdColumn::NAME
-                    ))
-                    .await?;
-                    Ok(())
-                })
-                .await;
-            match res {
+            match blocks.add_zstd_column(conn).await {
                 Ok(()) => {
                     info!(logger, "Added column for compressed blocks"; "table" => &blocks.qname);
                     column.check(conn, &blocks.namespace).await
@@ -1170,6 +1174,29 @@ mod data {
                           "table" => &blocks.qname, "error" => e.to_string());
                     Ok(false)
                 }
+            }
+        }
+
+        /// Add the column for compressed blocks now, however long ago nodes
+        /// last tried, and return why if that does not work
+        pub(crate) async fn add_zstd_column(
+            &self,
+            conn: &mut AsyncPgConnection,
+        ) -> Result<(), StoreError> {
+            let Storage::Private(Schema { blocks, .. }) = self else {
+                return Err(internal_error!(
+                    "blocks in shared tables are never compressed"
+                ));
+            };
+            blocks.add_zstd_column(conn).await?;
+            if blocks.zstd_column.check(conn, &blocks.namespace).await? {
+                Ok(())
+            } else {
+                Err(internal_error!(
+                    "the column {} is missing from {} after adding it",
+                    ZstdColumn::NAME,
+                    blocks.qname
+                ))
             }
         }
 
@@ -3290,6 +3317,19 @@ impl ChainStore {
     ) -> Result<CompressBlocksProgress, StoreError> {
         let (compressor, conn) = self.blocks_compressor().await?;
         compressor.run(conn, req, reporter).await
+    }
+
+    /// Compress blocks as `role` to see what users without some privileges
+    /// get
+    #[cfg(debug_assertions)]
+    pub async fn compress_blocks_as_for_tests(
+        &self,
+        role: &str,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let (compressor, conn) = self.blocks_compressor().await?;
+        compressor.run_as_for_tests(conn, role, req, reporter).await
     }
 
     pub async fn compress_blocks_status(&self) -> Result<CompressBlocksStatus, StoreError> {

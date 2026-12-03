@@ -1987,6 +1987,56 @@ fn compress_blocks_adds_column() {
 }
 
 #[test]
+fn only_the_owner_can_add_the_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+
+        // A user who may write the blocks table but does not own it can not
+        // add the column, and learns why at once. Like graphman, let the run
+        // carry on after pauses
+        let role = "compress_blocks_not_owner";
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role}")).await;
+        execute(&store, format!("grant usage on schema {nsp} to {role}")).await;
+        execute(
+            &store,
+            format!("grant select, update on {nsp}.blocks to {role}"),
+        )
+        .await;
+        let mut reporter = TestReporter {
+            allow_pauses: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.compress_blocks_as_for_tests(
+                role,
+                &compress_request(BlockCompression::Zstd(1)),
+                &mut reporter,
+            ),
+        )
+        .await;
+        let waited = start.elapsed();
+        execute(&store, format!("drop owned by {role}")).await;
+        execute(&store, format!("drop role {role}")).await;
+        let storage = column_storage(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+        restore_column(&store, &nsp).await;
+
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("only its owner"), "{err}");
+        assert!(waited < Duration::from_secs(5), "failed after {waited:?}");
+        assert_eq!(None, storage);
+    })
+}
+
+#[test]
 fn give_up_rather_than_queue_for_the_table() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
