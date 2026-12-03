@@ -431,7 +431,8 @@ Postgres supports `client_connection_check_interval`.
 
 The command also pauses, saying why, while a replication slot or the WAL archiver holds back more than
 `--max-wal-backlog` of WAL or the archiver fails, and while a session, replication slot or prepared transaction
-older than its latest writes keeps `VACUUM` from removing old rows; it names what holds them back. It needs to
+older than its latest writes keeps `VACUUM` from removing old rows; it names what holds them back, and ignores
+other `VACUUM`s, which hold nothing back. It needs to
 see how far replicas are behind, which a user who is not a superuser can only do with the `pg_read_all_stats` or
 `pg_monitor` role, and refuses to start without it when there are replicas.
 

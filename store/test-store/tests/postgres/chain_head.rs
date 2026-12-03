@@ -2429,6 +2429,73 @@ fn pause_while_cleanup_is_held_back() {
 }
 
 #[test]
+fn vacuum_elsewhere_does_not_hold_back_cleanup() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // A slow manual VACUUM of another table has a snapshot from before
+        // our writes, but VACUUM never holds back what other VACUUMs remove
+        for stmt in [
+            "drop table if exists public.compress_test_slow",
+            "create table public.compress_test_slow as
+               select n, repeat('x', 1000) as pad from generate_series(1, 4000) n",
+            "delete from public.compress_test_slow where n % 2 = 0",
+        ] {
+            execute(&store, stmt.to_string()).await;
+        }
+        let slow = tokio::spawn({
+            let store = store.cheap_clone();
+            async move {
+                let mut conn = store.get_conn_for_test().await.unwrap();
+                conn.batch_execute("set vacuum_cost_delay = 100; set vacuum_cost_limit = 1")
+                    .await
+                    .unwrap();
+                conn.batch_execute("vacuum public.compress_test_slow").await
+            }
+        });
+        let vacuuming = "select v.pid::text as name from pg_stat_progress_vacuum v
+                          where v.relid = 'public.compress_test_slow'::regclass"
+            .to_string();
+        let start = Instant::now();
+        while names(&store, vacuuming.clone()).await.is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "VACUUM did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        let still_vacuuming = !names(&store, vacuuming.clone()).await.is_empty();
+        execute(
+            &store,
+            "select pg_cancel_backend(pid) from pg_stat_progress_vacuum
+              where relid = 'public.compress_test_slow'::regclass"
+                .to_string(),
+        )
+        .await;
+        let _ = slow.await.unwrap();
+        execute(&store, "drop table public.compress_test_slow".to_string()).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(still_vacuuming, "the other VACUUM ended too soon to tell");
+        res.unwrap();
+    })
+}
+
+#[test]
 fn pause_while_a_slot_holds_wal() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {

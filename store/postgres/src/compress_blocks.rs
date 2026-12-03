@@ -1494,7 +1494,13 @@ impl BlocksCompressor {
     }
 
     /// What keeps VACUUM from cleaning up after the transaction `xid`. The
-    /// catalog horizon of logical slots does not matter for the blocks table
+    /// catalog horizon of logical slots does not matter for the blocks table.
+    /// A VACUUM holds nothing back for other VACUUMs, though it shows a
+    /// snapshot, and so does not count; neither do our own sessions, nor
+    /// autovacuum workers, which have no user and whose ANALYZE is short.
+    /// Every user can see `backend_xmin`, `usesysid` and the progress of a
+    /// VACUUM, while the type of a backend is hidden from users who may not
+    /// see its stats
     async fn cleanup_holders(
         &self,
         conn: &mut AsyncPgConnection,
@@ -1515,9 +1521,10 @@ impl BlocksCompressor {
                            coalesce(a.application_name, '?'), coalesce(a.state, '?'),
                            coalesce(a.xact_start::text, '?')) as what
                from pg_stat_activity a, ours
-              where a.pid <> pg_backend_pid()
+              where a.pid <> pg_backend_pid() and a.pid <> $2
                 and (a.datid = (select oid from db) or a.datid is null)
-                and a.backend_type is distinct from 'autovacuum worker'
+                and a.pid not in (select pid from pg_stat_progress_vacuum)
+                and a.usesysid is not null
                 and greatest(age(a.backend_xmin), age(a.backend_xid)) >= ours.age
              union all
              select format('replication slot %s', s.slot_name)
@@ -1530,6 +1537,7 @@ impl BlocksCompressor {
               where p.database = current_database() and age(p.transaction) >= ours.age",
         )
         .bind::<Text, _>(xid)
+        .bind::<Integer, _>(AtomicI32::load(&self.vacuum_pid, Ordering::SeqCst))
         .load::<Holder>(conn)
         .await?
         .into_iter()
