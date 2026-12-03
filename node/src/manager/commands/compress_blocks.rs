@@ -74,11 +74,13 @@ pub async fn run(
     compression: BlockCompression,
     max_rate: u64,
     vacuum_every: Option<u64>,
+    max_wal_backlog: u64,
 ) -> Result<(), Error> {
     let req = CompressBlocksRequest {
         compression,
         max_wal_rate: max_rate * MB,
         vacuum_every: vacuum_every.map(|gb| gb * GB),
+        max_wal_backlog: max_wal_backlog * GB,
     };
     let progress = chain_store
         .compress_blocks(&req, &mut Reporter::new())
