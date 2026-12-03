@@ -398,8 +398,10 @@ node might use it.
 it got. It can be stopped at any point; running it again continues where it left off, unless it is run with a
 different compression, which starts again from the first block. Every compressed block is checked to uncompress to
 the original before it is written. A block that a node changes or locks while the command works on it keeps what
-the node wrote, and is tried again at the end; blocks that are still locked or changed after a few attempts are
-left as they are, and running the command again rewrites them. `status` shows how far the last run got.
+the node wrote, and is tried again at the end. Blocks that are still locked or changed after a few attempts, and
+blocks that can not be converted, for example because their compressed data is damaged, are left as they are;
+the command then ends with an error that says how many there are, and running it again tries them again.
+`status` shows how far the last run got, and how many blocks it left as they were.
 
 Rewriting blocks frees the space that the old blocks took up inside the table, and the command runs `VACUUM` every
 so often so that later writes reuse that space. The table therefore grows by at most about twice the amount of

@@ -1575,13 +1575,20 @@ fn uncompress_blocks() {
         )
         .await;
 
+        // The run tells us that it could not uncompress a block
         let mut reporter = TestReporter::default();
-        let progress = store
+        let err = store
             .compress_blocks(&compress_request(BlockCompression::None), &mut reporter)
             .await
-            .unwrap();
-        assert_eq!(BlockCompression::None, progress.compression);
-        assert_eq!(4, progress.blocks);
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("left 1 block as it was"), "{err}");
+        let CompressBlocksStatus::Finished(status) = store.compress_blocks_status().await.unwrap()
+        else {
+            panic!("uncompressing blocks did not finish");
+        };
+        assert_eq!(BlockCompression::None, status.compression);
+        assert_eq!((1, 0), (status.failed, status.skipped));
         for (block, data) in restored.into_iter().zip(stored) {
             let raw = raw_block(&store, &nsp, block).await;
             assert_eq!((data, None), (raw.data, raw.data_zstd), "{}", block.number);

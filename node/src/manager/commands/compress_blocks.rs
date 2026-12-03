@@ -87,13 +87,6 @@ pub async fn run(
         "stored the blocks for {} with {}",
         chain_store.chain, progress.compression
     );
-    if progress.skipped > 0 {
-        println!(
-            "{} blocks were left as they were since they were locked or changed each time; \
-             run this again to rewrite them",
-            progress.skipped
-        );
-    }
     Ok(())
 }
 
@@ -111,19 +104,30 @@ pub async fn status(chain_store: Arc<ChainStore>) -> Result<(), Error> {
                     progress.retry
                 );
             }
+            left_as_they_were(&progress);
         }
         CompressBlocksStatus::Finished(progress) => {
             println!(
                 "finished; all blocks up to {} are stored with {}",
                 progress.last_block, progress.compression
             );
-            if progress.skipped > 0 {
-                println!(
-                    "{} blocks were left as they were since they were locked or changed each time",
-                    progress.skipped
-                );
-            }
+            left_as_they_were(&progress);
         }
     }
     Ok(())
+}
+
+fn left_as_they_were(progress: &CompressBlocksProgress) {
+    if progress.failed > 0 {
+        println!(
+            "{} blocks were left as they were since they could not be converted",
+            progress.failed
+        );
+    }
+    if progress.skipped > 0 {
+        println!(
+            "{} blocks were left as they were since they were locked or changed each time",
+            progress.skipped
+        );
+    }
 }

@@ -79,6 +79,9 @@ pub struct CompressBlocksProgress {
     /// How many blocks were left as they were because they were locked or
     /// changed every time we tried to rewrite them
     pub skipped: usize,
+    /// How many blocks were left as they were because they could not be
+    /// converted, for example since their compressed data was damaged
+    pub failed: usize,
     /// How many blocks this process rewrote
     pub blocks: usize,
     /// How much space these blocks took up before and after
@@ -278,6 +281,8 @@ struct ProgressRow {
     retry: Vec<Vec<u8>>,
     #[diesel(sql_type = BigInt)]
     skipped: i64,
+    #[diesel(sql_type = BigInt)]
+    failed: i64,
 }
 
 #[derive(QueryableByName)]
@@ -375,6 +380,8 @@ struct Done {
     new_bytes: u64,
     /// The blocks that still need to be tried again
     retry: Vec<Vec<u8>>,
+    /// How many blocks we could not convert
+    failed: usize,
     /// How long the batch took, and how much WAL the database wrote
     elapsed: Duration,
     wal_bytes: u64,
@@ -592,7 +599,40 @@ impl BlocksCompressor {
             self.vacuum(conn, reporter, &pace, &mut state, false)
                 .await?;
         }
-        Ok(state.progress)
+        Self::left_as_they_were(state.progress)
+    }
+
+    /// Fail if blocks were left as they were, since they are not stored the
+    /// way we were asked to
+    fn left_as_they_were(
+        progress: CompressBlocksProgress,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let CompressBlocksProgress {
+            failed, skipped, ..
+        } = progress;
+        if failed + skipped == 0 {
+            return Ok(progress);
+        }
+        let mut why = Vec::new();
+        if failed > 0 {
+            why.push(format!(
+                "{failed} could not be converted, as the messages above say"
+            ));
+        }
+        if skipped > 0 {
+            why.push(format!(
+                "{skipped} were locked or changed each time we tried"
+            ));
+        }
+        let count = match failed + skipped {
+            1 => "1 block as it was".to_string(),
+            n => format!("{n} blocks as they were"),
+        };
+        Err(anyhow!(
+            "left {count}: {}; running the command again tries them again",
+            why.join(" and ")
+        )
+        .into())
     }
 
     /// Only the owner can run VACUUM on the table, and VACUUM silently skips
@@ -859,7 +899,8 @@ impl BlocksCompressor {
                last_block  int8 not null,
                compression text not null,
                retry       bytea[] not null default '{{}}',
-               skipped     int8 not null default 0
+               skipped     int8 not null default 0,
+               failed      int8 not null default 0
              )",
             self.progress
         ))
@@ -896,7 +937,7 @@ impl BlocksCompressor {
 
     async fn load(&self, conn: &mut AsyncPgConnection) -> Result<Option<State>, StoreError> {
         let row = sql_query(format!(
-            "select next_block, last_block, compression, retry, skipped from {}",
+            "select next_block, last_block, compression, retry, skipped, failed from {}",
             self.progress
         ))
         .load::<ProgressRow>(conn)
@@ -912,6 +953,7 @@ impl BlocksCompressor {
             last_block: row.last_block,
             retry: row.retry.len(),
             skipped: row.skipped as usize,
+            failed: row.failed as usize,
             ..Default::default()
         };
         Ok(Some(State {
@@ -1063,14 +1105,14 @@ impl BlocksCompressor {
             Batch::Numbers { .. } => rows.iter().map(|row| row.hash.clone()).collect(),
             Batch::Hashes(hashes) => hashes.iter().cloned().collect(),
         };
-        let rewrites = Self::plan(rows, compression, reporter).await?;
+        let (rewrites, failed) = Self::plan(rows, compression, reporter).await?;
         let next_block = match batch {
             Batch::Numbers { last, .. } => Some(last + 1),
             Batch::Hashes(_) => None,
         };
 
         let mut done = self
-            .write(conn, rewrites, next_block, &state.retry, &tried)
+            .write(conn, rewrites, failed, next_block, &state.retry, &tried)
             .await?;
         done.elapsed = start.elapsed();
         done.wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
@@ -1078,6 +1120,7 @@ impl BlocksCompressor {
         let progress = &mut state.progress;
         progress.retry = state.retry.len();
         progress.blocks += done.blocks;
+        progress.failed += done.failed;
         progress.old_bytes += done.old_bytes;
         progress.new_bytes += done.new_bytes;
         progress.wal_bytes += done.wal_bytes;
@@ -1091,7 +1134,7 @@ impl BlocksCompressor {
         rows: Vec<BlockRow>,
         compression: BlockCompression,
         reporter: &mut dyn CompressBlocksReporter,
-    ) -> Result<Vec<Rewrite>, StoreError> {
+    ) -> Result<(Vec<Rewrite>, usize), StoreError> {
         let (rewrites, problems) = graph::spawn_blocking_allow_panic(move || {
             let mut rewrites = Vec::new();
             let mut problems = Vec::new();
@@ -1110,7 +1153,7 @@ impl BlocksCompressor {
         for problem in &problems {
             reporter.message(problem);
         }
-        Ok(rewrites)
+        Ok((rewrites, problems.len()))
     }
 
     /// Write `rewrites` in one short transaction without waiting for row locks,
@@ -1120,6 +1163,7 @@ impl BlocksCompressor {
         &self,
         conn: &mut AsyncPgConnection,
         rewrites: Vec<Rewrite>,
+        failed: usize,
         next_block: Option<i64>,
         retry: &[Vec<u8>],
         tried: &HashSet<Vec<u8>>,
@@ -1149,7 +1193,10 @@ impl BlocksCompressor {
                 .collect()
             };
 
-            let mut done = Done::default();
+            let mut done = Done {
+                failed,
+                ..Default::default()
+            };
             let mut old_sizes = std::collections::HashMap::new();
             let mut hashes = Vec::new();
             let mut xmins = Vec::new();
@@ -1218,11 +1265,13 @@ impl BlocksCompressor {
                 .collect();
 
             sql_query(format!(
-                "update {} set next_block = coalesce($1, next_block), retry = $2",
+                "update {} set next_block = coalesce($1, next_block), retry = $2,
+                               failed = failed + $3",
                 self.progress
             ))
             .bind::<Nullable<BigInt>, _>(next_block)
             .bind::<Array<Bytea>, _>(&done.retry)
+            .bind::<BigInt, _>(failed as i64)
             .execute(conn)
             .await?;
             Ok(done)
