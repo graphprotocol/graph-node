@@ -3288,8 +3288,8 @@ impl ChainStore {
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
-        let (compressor, mut conn) = self.blocks_compressor().await?;
-        compressor.run(&mut conn, req, reporter).await
+        let (compressor, conn) = self.blocks_compressor().await?;
+        compressor.run(conn, req, reporter).await
     }
 
     pub async fn compress_blocks_status(&self) -> Result<CompressBlocksStatus, StoreError> {

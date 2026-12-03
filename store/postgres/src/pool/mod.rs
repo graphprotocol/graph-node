@@ -131,6 +131,12 @@ impl PermittedConnection {
         TransactionBuilder::new(self)
     }
 
+    /// Take the connection out of the pool, so that it is closed when it is
+    /// dropped rather than handed out again, even with a query still running
+    pub(crate) fn detach(self) -> diesel_async::AsyncPgConnection {
+        deadpool::managed::Object::take(self.conn)
+    }
+
     /// Run `callback` inside a transaction on this connection. Commits on
     /// `Ok`, rolls back on `Err`. The callback receives `&mut PermittedConnection`;
     /// pass it to functions needing `&mut AsyncPgConnection` via deref coercion.

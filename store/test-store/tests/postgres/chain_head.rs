@@ -1754,6 +1754,210 @@ fn vacuum_gives_way_to_others() {
     })
 }
 
+/// Whether our VACUUM still runs on the server
+async fn vacuum_backends(store: &DieselChainStore) -> Vec<String> {
+    names(
+        store,
+        "select pid::text as name from pg_stat_activity
+          where query like '/* graph-node compress-blocks */%' and pid <> pg_backend_pid()"
+            .to_string(),
+    )
+    .await
+}
+
+/// Wait up to `limit` for our VACUUM to stop on the server, and return the
+/// backends still running it. A connection that went back to the pool while
+/// it still ran VACUUM can not answer, so give up after a while
+async fn wait_for_vacuum_to_stop(store: &DieselChainStore, limit: Duration) -> Vec<String> {
+    let wait = async {
+        let start = Instant::now();
+        loop {
+            let running = vacuum_backends(store).await;
+            if running.is_empty() || start.elapsed() > limit {
+                return running;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(limit + Duration::from_secs(5), wait)
+        .await
+        .unwrap_or_else(|_| vec!["no answer; a connection in the pool still runs VACUUM".into()])
+}
+
+/// Hold a lock that keeps our VACUUM waiting until the transaction ends
+async fn block_vacuum(
+    store: &DieselChainStore,
+    nsp: &str,
+) -> impl diesel_async::SimpleAsyncConnection {
+    use diesel_async::SimpleAsyncConnection as _;
+
+    let mut holder = store.get_conn_for_test().await.unwrap();
+    holder
+        .batch_execute(&format!(
+            "begin; lock table {nsp}.blocks in share update exclusive mode"
+        ))
+        .await
+        .unwrap();
+    holder
+}
+
+#[test]
+fn stop_vacuum_when_the_client_dies() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let mut holder = block_vacuum(&store, &nsp).await;
+
+        // The run dies while its VACUUM waits for the lock, like a process
+        // that was killed
+        let (running_tx, running_rx) = tokio::sync::oneshot::channel();
+        let running_tx = Arc::new(std::sync::Mutex::new(Some(running_tx)));
+        let mut reporter = TestReporter::with_hook(move |step| {
+            if step == CompressBlocksStep::VacuumRunning
+                && let Some(tx) = running_tx.lock().unwrap().take()
+            {
+                tx.send(()).unwrap();
+            }
+            async { Ok(()) }.boxed()
+        });
+        let run = tokio::spawn({
+            let store = store.cheap_clone();
+            async move {
+                let req = CompressBlocksRequest {
+                    vacuum_every: Some(1),
+                    ..compress_request(BlockCompression::Zstd(1))
+                };
+                store.compress_blocks(&req, &mut reporter).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(15), running_rx)
+            .await
+            .expect("VACUUM did not start")
+            .unwrap();
+        run.abort();
+        let _ = run.await;
+
+        let running = wait_for_vacuum_to_stop(&store, Duration::from_secs(10)).await;
+        holder.batch_execute("rollback").await.unwrap();
+        // The lock that keeps two runs apart went with the dead run
+        let locks = names(
+            &store,
+            "select pid::text as name from pg_locks
+              where locktype = 'advisory' and classid = 4 and objsubid = 2"
+                .to_string(),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+        assert_eq!(Vec::<String>::new(), running);
+        assert_eq!(Vec::<String>::new(), locks);
+    })
+}
+
+#[test]
+fn stop_vacuum_when_watching_it_fails() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let mut holder = block_vacuum(&store, &nsp).await;
+
+        let mut reporter = TestReporter::with_hook(|step| {
+            async move {
+                if step == CompressBlocksStep::VacuumRunning {
+                    Err(StoreError::Unknown(anyhow!("watching VACUUM failed")))
+                } else {
+                    Ok(())
+                }
+            }
+            .boxed()
+        });
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            store.compress_blocks(&req, &mut reporter),
+        )
+        .await;
+
+        // We cancel the VACUUM before we return, so it is gone right away
+        let running = wait_for_vacuum_to_stop(&store, Duration::ZERO).await;
+        holder.batch_execute("rollback").await.unwrap();
+        reset_compress_blocks(&store, &nsp).await;
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("watching VACUUM failed"), "{err}");
+        assert_eq!(Vec::<String>::new(), running);
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_vacuum_on_ctrl_c() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let mut holder = block_vacuum(&store, &nsp).await;
+
+        // Press Ctrl-C while our VACUUM waits for the lock. The run listens
+        // for it by then, so the signal does not end the test process
+        let mut reporter = TestReporter::with_hook(|step| {
+            async move {
+                if step == CompressBlocksStep::VacuumRunning {
+                    let pid = std::process::id().to_string();
+                    let status = std::process::Command::new("kill")
+                        .args(["-INT", &pid])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            store.compress_blocks(&req, &mut reporter),
+        )
+        .await;
+
+        let running = wait_for_vacuum_to_stop(&store, Duration::ZERO).await;
+        holder.batch_execute("rollback").await.unwrap();
+        let progress = names(
+            &store,
+            format!(
+                "select next_block::text as name from public.compress_blocks_progress
+                  where namespace = '{nsp}'"
+            ),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("interrupted"), "{err}");
+        assert_eq!(Vec::<String>::new(), running);
+        // All blocks were written before VACUUM ran, and that was saved
+        assert_eq!(vec!["3".to_string()], progress);
+    })
+}
+
 #[test]
 fn compress_blocks_adds_column() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];

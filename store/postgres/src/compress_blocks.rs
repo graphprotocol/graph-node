@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -11,10 +12,11 @@ use async_trait::async_trait;
 use diesel::sql_query;
 use diesel::sql_types::{Array, BigInt, Bool, Bytea, Integer, Jsonb, Nullable, Text};
 use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
-use graph::prelude::{Error, Logger, StoreError, serde_json as json};
+use graph::prelude::{Error, Logger, StoreError, serde_json as json, warn};
 
 use crate::block_compression::{BlockCompression, decompress, is_placeholder};
 use crate::chain_store::{Storage, ZSTD_COLUMN as ZSTD};
+use crate::pool::PermittedConnection;
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{AsyncPgConnection, ConnectionPool, advisory_lock, catalog, copy};
 
@@ -45,6 +47,10 @@ const VACUUM_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Settings for our VACUUM. A short cost delay keeps it from hogging I/O
 const VACUUM_MEMORY: &str = "1GB";
 const VACUUM_COST_DELAY_MS: u64 = 2;
+/// How often the server checks during our VACUUM whether we are still
+/// there, and how long we wait for our VACUUM to stop after cancelling it
+const CLIENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const CANCEL_WAIT: Duration = Duration::from_secs(10);
 /// Marks the statement of our VACUUM so that we never cancel anything else
 const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
 
@@ -170,6 +176,9 @@ pub enum CompressBlocksStep {
     Retry { attempt: usize, blocks: usize },
     /// We are about to run VACUUM on the blocks table
     Vacuum,
+    /// Our VACUUM is running, and we are about to check whether it needs to
+    /// give way
+    VacuumRunning,
 }
 
 #[async_trait]
@@ -287,6 +296,12 @@ struct ProgressRow {
     skipped: i64,
     #[diesel(sql_type = BigInt)]
     failed: i64,
+}
+
+#[derive(QueryableByName)]
+struct Running {
+    #[diesel(sql_type = Bool)]
+    running: bool,
 }
 
 #[derive(QueryableByName)]
@@ -418,6 +433,44 @@ pub(crate) struct BlocksCompressor {
     logger: Logger,
     /// Where VACUUM gets its connection
     pool: ConnectionPool,
+    /// The process id of our VACUUM while it runs, and 0 otherwise
+    vacuum_pid: AtomicI32,
+}
+
+/// The connection of a run, which holds the lock that keeps two runs apart.
+/// If the run is dropped before it ends, close the connection rather than
+/// put it back in the pool, so that the lock does not outlive the run
+struct CloseOnDrop(Option<PermittedConnection>);
+
+impl CloseOnDrop {
+    fn get(&mut self) -> &mut AsyncPgConnection {
+        self.0
+            .as_mut()
+            .expect("the connection is there until released")
+    }
+
+    /// Put the connection back in the pool
+    fn release(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
+/// Resolve when the user presses Ctrl-C. Listening for it replaces the
+/// default of ending the process, so if listening fails, never resolve
+async fn interrupted(logger: &Logger) {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        warn!(logger, "can not listen for Ctrl-C to stop compressing blocks cleanly";
+              "error" => e.to_string());
+        std::future::pending::<()>().await;
+    }
 }
 
 /// The number in the name of the namespace, which is unique in a database
@@ -445,6 +498,7 @@ impl BlocksCompressor {
             storage,
             logger,
             pool,
+            vacuum_pid: AtomicI32::new(0),
         })
     }
 
@@ -540,12 +594,36 @@ impl BlocksCompressor {
     /// same compression did not finish, continue it
     pub(crate) async fn run(
         &self,
+        conn: PermittedConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let mut conn = CloseOnDrop(Some(conn));
+        let res = self.run_on(conn.get(), req, reporter).await;
+        conn.release();
+        res
+    }
+
+    async fn run_on(
+        &self,
         conn: &mut AsyncPgConnection,
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
         self.lock(conn).await?;
-        let res = self.run_locked(conn, req, reporter).await;
+        let res = tokio::select! {
+            res = self.run_locked(conn, req, reporter) => res,
+            () = interrupted(&self.logger) => {
+                // Every batch saves the progress as it is written, so only
+                // a VACUUM can be left to stop
+                let msg = "interrupted; the progress of every batch written so far is saved, \
+                           and running the command again continues from there";
+                match self.cancel_dropped_vacuum().await {
+                    Ok(()) => Err(anyhow!(msg).into()),
+                    Err(e) => Err(anyhow!("{msg}; cancelling our VACUUM failed: {e:#}").into()),
+                }
+            }
+        };
         self.unlock(conn, res).await
     }
 
@@ -737,7 +815,7 @@ impl BlocksCompressor {
 
             let start = Instant::now();
             let wal_start = self.wal_lsn(conn).await?;
-            let waiters = self.try_vacuum(conn, truncate).await?;
+            let waiters = self.try_vacuum(conn, reporter, truncate).await?;
             let wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
             state.progress.wal_bytes += wal_bytes;
             if waiters.is_empty() {
@@ -765,33 +843,22 @@ impl BlocksCompressor {
 
     /// Run VACUUM on another connection, and cancel it when anybody waited
     /// for a lock on the table for longer than `MAX_LOCK_WAIT` since a VACUUM
-    /// we start does not give way like autovacuum. Return who waited
+    /// we start does not give way like autovacuum. Return who waited. The
+    /// connection leaves the pool and is closed afterwards, so that a VACUUM
+    /// we stop watching never holds up whoever gets the connection next
     async fn try_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
         truncate: bool,
     ) -> Result<Vec<String>, StoreError> {
-        #[derive(QueryableByName)]
-        struct Session {
-            #[diesel(sql_type = Integer)]
-            pid: i32,
-            #[diesel(sql_type = Text)]
-            maintenance_work_mem: String,
-            #[diesel(sql_type = Text)]
-            vacuum_cost_delay: String,
-            #[diesel(sql_type = Text)]
-            statement_timeout: String,
-        }
-
-        let mut vacuum_conn = self.pool.get_permitted().await?;
-        let session: Session = sql_query(
-            "select pg_backend_pid() as pid,
-                    current_setting('maintenance_work_mem') as maintenance_work_mem,
-                    current_setting('vacuum_cost_delay') as vacuum_cost_delay,
-                    current_setting('statement_timeout') as statement_timeout",
-        )
-        .get_result(&mut vacuum_conn)
-        .await?;
+        let mut vacuum_conn = self.pool.get_permitted().await?.detach();
+        let pid = sql_query("select pg_backend_pid()::int8 as number")
+            .get_result::<Number>(&mut vacuum_conn)
+            .await?
+            .number
+            .ok_or_else(|| anyhow!("could not read the process id of our VACUUM"))?
+            as i32;
         vacuum_conn
             .batch_execute(&format!(
                 "set maintenance_work_mem = '{VACUUM_MEMORY}';
@@ -799,57 +866,96 @@ impl BlocksCompressor {
                  set statement_timeout = 0"
             ))
             .await?;
+        // If we die without cancelling it, the server stops our VACUUM once
+        // it notices that we are gone. Not every platform can notice
+        let check = format!(
+            "set client_connection_check_interval = {}",
+            CLIENT_CHECK_INTERVAL.as_millis()
+        );
+        if let Err(e) = vacuum_conn.batch_execute(&check).await {
+            reporter.message(&format!(
+                "the server can not stop our VACUUM by itself if this process dies, since \
+                 setting client_connection_check_interval failed: {e}"
+            ));
+        }
 
         let vacuum = format!(
             "{VACUUM_MARKER} vacuum (index_cleanup on, truncate {}) {}",
             if truncate { "on" } else { "off" },
             self.blocks
         );
+        /// How watching our VACUUM ended
+        enum Watched {
+            Finished(Result<(), diesel::result::Error>),
+            GiveWay(Vec<String>),
+            Failed(StoreError),
+        }
+
+        self.vacuum_pid.store(pid, Ordering::SeqCst);
+        let vacuum = vacuum_conn.batch_execute(&vacuum);
+        tokio::pin!(vacuum);
         let mut waiting_since: HashMap<i32, Instant> = HashMap::new();
-        let mut gave_way = Vec::new();
-        let res = {
-            let vacuum = vacuum_conn.batch_execute(&vacuum);
-            tokio::pin!(vacuum);
-            loop {
-                tokio::select! {
-                    res = &mut vacuum => break res,
-                    _ = tokio::time::sleep(VACUUM_WATCH_INTERVAL) => {
-                        if !gave_way.is_empty() {
-                            continue;
-                        }
-                        let waiters = self.lock_waiters(conn, session.pid).await?;
-                        let now = Instant::now();
-                        waiting_since.retain(|pid, _| waiters.iter().any(|w| w.pid == *pid));
-                        let mut waited = false;
-                        for waiter in &waiters {
-                            let since = *waiting_since.entry(waiter.pid).or_insert(now);
-                            waited |= now.duration_since(since) >= MAX_LOCK_WAIT;
-                        }
-                        if waited {
-                            self.cancel_vacuum(conn, session.pid).await?;
-                            gave_way = waiters.into_iter().map(|w| w.what).collect();
-                        }
+        let watched = loop {
+            tokio::select! {
+                res = &mut vacuum => break Watched::Finished(res),
+                _ = tokio::time::sleep(VACUUM_WATCH_INTERVAL) => {
+                    match self.watch_vacuum(conn, reporter, pid, &mut waiting_since).await {
+                        Ok(None) => {}
+                        Ok(Some(waiters)) => break Watched::GiveWay(waiters),
+                        Err(e) => break Watched::Failed(e),
                     }
                 }
             }
         };
+        let res = match watched {
+            Watched::Finished(res) => res.map(|()| Vec::new()).map_err(StoreError::from),
+            Watched::GiveWay(waiters) => match self.cancel_vacuum(conn, pid).await {
+                Ok(()) => match vacuum.await {
+                    Ok(()) => Ok(Vec::new()),
+                    Err(_) => Ok(waiters),
+                },
+                Err(e) => Err(e),
+            },
+            // Never leave our VACUUM running when we stop watching it
+            Watched::Failed(e) => {
+                let cancelled = self.cancel_vacuum(conn, pid).await;
+                let ended = tokio::time::timeout(CANCEL_WAIT, &mut vacuum).await;
+                match (cancelled, ended) {
+                    (Ok(()), Ok(_)) => Err(e),
+                    (Err(cancel), _) => {
+                        Err(anyhow!("{e:#}; cancelling our VACUUM failed, too: {cancel:#}").into())
+                    }
+                    (Ok(()), Err(_)) => Err(anyhow!(
+                        "{e:#}; our VACUUM did not stop within {}s of cancelling it",
+                        CANCEL_WAIT.as_secs()
+                    )
+                    .into()),
+                }
+            }
+        };
+        self.vacuum_pid.store(0, Ordering::SeqCst);
+        res
+    }
 
-        // The connection goes back to the pool
-        let restored = sql_query(
-            "select set_config('maintenance_work_mem', $1, false),
-                    set_config('vacuum_cost_delay', $2, false),
-                    set_config('statement_timeout', $3, false)",
-        )
-        .bind::<Text, _>(&session.maintenance_work_mem)
-        .bind::<Text, _>(&session.vacuum_cost_delay)
-        .bind::<Text, _>(&session.statement_timeout)
-        .execute(&mut vacuum_conn)
-        .await;
-        match res {
-            Ok(()) => restored.map(|_| Vec::new()).map_err(StoreError::from),
-            Err(_) if !gave_way.is_empty() => restored.map(|_| gave_way).map_err(StoreError::from),
-            Err(e) => Err(e.into()),
+    /// Check whether our VACUUM, running as `pid`, needs to give way, and
+    /// return who waited for it if it does
+    async fn watch_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pid: i32,
+        waiting_since: &mut HashMap<i32, Instant>,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        reporter.reached(CompressBlocksStep::VacuumRunning).await?;
+        let waiters = self.lock_waiters(conn, pid).await?;
+        let now = Instant::now();
+        waiting_since.retain(|pid, _| waiters.iter().any(|w| w.pid == *pid));
+        let mut waited = false;
+        for waiter in &waiters {
+            let since = *waiting_since.entry(waiter.pid).or_insert(now);
+            waited |= now.duration_since(since) >= MAX_LOCK_WAIT;
         }
+        Ok(waited.then(|| waiters.into_iter().map(|w| w.what).collect()))
     }
 
     /// The sessions other than `vacuum_pid` that wait for a lock on the
@@ -881,11 +987,28 @@ impl BlocksCompressor {
         Ok(waiters)
     }
 
+    /// Cancel our VACUUM, running as `pid`. If that fails on `conn`, which
+    /// may be what failed in the first place, try again on a new connection
     async fn cancel_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
         pid: i32,
     ) -> Result<(), StoreError> {
+        match Self::cancel_backend(conn, pid).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let mut fresh = self.pool.get_permitted().await.map_err(|e2| {
+                    anyhow!("{e:#}; getting another connection to cancel it failed: {e2:#}")
+                })?;
+                Self::cancel_backend(&mut fresh, pid).await
+            }
+        }
+    }
+
+    async fn cancel_backend<C>(conn: &mut C, pid: i32) -> Result<(), StoreError>
+    where
+        C: diesel_async::AsyncConnection<Backend = diesel::pg::Pg> + Send,
+    {
         sql_query(format!(
             "select pg_cancel_backend(pid) from pg_stat_activity
               where pid = $1 and state = 'active' and query like '{VACUUM_MARKER}%'"
@@ -893,6 +1016,38 @@ impl BlocksCompressor {
         .bind::<Integer, _>(pid)
         .execute(conn)
         .await?;
+        Ok(())
+    }
+
+    /// Cancel our VACUUM if one runs, for when the work that watched it was
+    /// dropped, and wait until it has stopped
+    async fn cancel_dropped_vacuum(&self) -> Result<(), StoreError> {
+        let pid = self.vacuum_pid.swap(0, Ordering::SeqCst);
+        if pid == 0 {
+            return Ok(());
+        }
+        let mut conn = self.pool.get_permitted().await?;
+        Self::cancel_backend(&mut conn, pid).await?;
+        let start = Instant::now();
+        let running = format!(
+            "select count(*) > 0 as running from pg_stat_activity
+              where pid = $1 and query like '{VACUUM_MARKER}%'"
+        );
+        while sql_query(&running)
+            .bind::<Integer, _>(pid)
+            .get_result::<Running>(&mut conn)
+            .await?
+            .running
+        {
+            if start.elapsed() > CANCEL_WAIT {
+                return Err(anyhow!(
+                    "our VACUUM (process {pid}) did not stop within {}s of cancelling it",
+                    CANCEL_WAIT.as_secs()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         Ok(())
     }
 
