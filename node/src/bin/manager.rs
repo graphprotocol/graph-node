@@ -622,6 +622,10 @@ pub enum CompressBlocksCommand {
         /// How many MB of WAL to write per second at most
         #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
         max_rate: u64,
+        /// Run VACUUM after rewriting this many GB of blocks. By default, the
+        /// size of the index of the TOAST table, but at least 1 GiB
+        #[clap(long, value_parser = clap::value_parser!(u64).range(1..))]
+        vacuum_every: Option<u64>,
     },
     /// Show how far the last run got
     Status,
@@ -1576,7 +1580,8 @@ async fn main() -> anyhow::Result<()> {
                         Run {
                             compression,
                             max_rate,
-                        } => run(chain_store, compression, max_rate).await,
+                            vacuum_every,
+                        } => run(chain_store, compression, max_rate, vacuum_every).await,
                         Status => status(chain_store).await,
                     }
                 }

@@ -3249,7 +3249,10 @@ impl ChainStore {
             )));
         }
         let conn = self.pool.get_permitted().await?;
-        Ok((BlocksCompressor::new(&self.storage.to_string()), conn))
+        Ok((
+            BlocksCompressor::new(&self.storage.to_string(), self.pool.clone()),
+            conn,
+        ))
     }
 
     /// Rewrite the blocks that are already stored so that they are stored

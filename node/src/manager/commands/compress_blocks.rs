@@ -8,6 +8,7 @@ use graph_store_postgres::{
 };
 
 const MB: u64 = 1_000_000;
+const GB: u64 = 1_000_000_000;
 
 /// How often to print progress
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -72,10 +73,12 @@ pub async fn run(
     chain_store: Arc<ChainStore>,
     compression: BlockCompression,
     max_rate: u64,
+    vacuum_every: Option<u64>,
 ) -> Result<(), Error> {
     let req = CompressBlocksRequest {
         compression,
         max_wal_rate: max_rate * MB,
+        vacuum_every: vacuum_every.map(|gb| gb * GB),
     };
     let progress = chain_store
         .compress_blocks(&req, &mut Reporter::new())

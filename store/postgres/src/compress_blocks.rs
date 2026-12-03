@@ -2,20 +2,20 @@
 //! where it is stored, a batch at a time, while the chain is in use. A block
 //! that a node changes while we work on it keeps what the node wrote
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
 use diesel::sql_query;
-use diesel::sql_types::{Array, BigInt, Bool, Bytea, Jsonb, Nullable, Text};
+use diesel::sql_types::{Array, BigInt, Bool, Bytea, Integer, Jsonb, Nullable, Text};
 use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
 use graph::prelude::{Error, StoreError, serde_json as json};
 
 use crate::block_compression::{BlockCompression, decompress, is_placeholder};
 use crate::vid_batcher::AdaptiveBatchSize;
-use crate::{AsyncPgConnection, advisory_lock, catalog, copy};
+use crate::{AsyncPgConnection, ConnectionPool, advisory_lock, catalog, copy};
 
 /// Blocks can be large, and we hold a whole batch in memory
 const MAX_BATCH_SIZE: i64 = 100;
@@ -35,6 +35,25 @@ const MAX_LOCK_ATTEMPTS: usize = 60;
 const RETRY_ATTEMPTS: usize = 3;
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
+/// We run VACUUM after rewriting this many bytes of blocks at least, and no
+/// less than the size of the index of the TOAST table since VACUUM reads it all
+const MIN_VACUUM_EVERY: u64 = 1 << 30;
+/// How often our VACUUM checks whether others wait for a lock on the table,
+/// and how long they may wait before it gives way and we try again later
+const VACUUM_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_LOCK_WAIT: Duration = Duration::from_secs(1);
+const VACUUM_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// Settings for our VACUUM. A short cost delay keeps it from hogging I/O
+const VACUUM_MEMORY: &str = "1GB";
+const VACUUM_COST_DELAY_MS: u64 = 2;
+/// Marks the statement of our VACUUM so that we never cancel anything else
+const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
+
+const MB: u64 = 1_000_000;
+
+/// How long to wait before checking whether a reason to pause went away
+const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// The setting in which SQL tells us why it could not take a lock
 const LOCK_FAILURE_SETTING: &str = "graph_node.compress_blocks_lock_failure";
 
@@ -44,6 +63,9 @@ pub struct CompressBlocksRequest {
     pub compression: BlockCompression,
     /// How many bytes of WAL to write per second at most
     pub max_wal_rate: u64,
+    /// Run VACUUM after rewriting this many bytes of blocks. By default, the
+    /// size of the index of the TOAST table, but at least 1 GiB
+    pub vacuum_every: Option<u64>,
 }
 
 /// How far compressing blocks has gotten
@@ -89,6 +111,18 @@ pub enum CompressBlocksPause {
         why: String,
         attempts: usize,
     },
+    /// Our VACUUM gave way to these sessions that waited for a lock
+    VacuumGaveWay { table: String, waiters: Vec<String> },
+    /// A VACUUM that prevents transaction ID wraparound runs on the table
+    Wraparound { table: String, pids: Vec<i64> },
+    /// The table grew by more than we allow, which happens when VACUUM can
+    /// not clean up after us
+    Growth {
+        table: String,
+        start: u64,
+        size: u64,
+        limit: u64,
+    },
 }
 
 impl fmt::Display for CompressBlocksPause {
@@ -108,6 +142,30 @@ impl fmt::Display for CompressBlocksPause {
                 "could not lock {table} ({why}) after {attempts} attempts; trying again in {}s",
                 LOCK_RETRY_INTERVAL.as_secs()
             ),
+            CompressBlocksPause::VacuumGaveWay { table, waiters } => write!(
+                f,
+                "stopped VACUUM of {table} since others waited for a lock on it: {}; \
+                 trying again once nobody waits",
+                waiters.join(", ")
+            ),
+            CompressBlocksPause::Growth {
+                table,
+                start,
+                size,
+                limit,
+            } => write!(
+                f,
+                "{table} grew from {} MB to {} MB, more than the {} MB we allow; \
+                 something may keep VACUUM from cleaning up",
+                start / MB,
+                size / MB,
+                limit / MB
+            ),
+            CompressBlocksPause::Wraparound { table, pids } => write!(
+                f,
+                "a VACUUM that prevents transaction ID wraparound runs on {table} (pid {pids:?}); \
+                 waiting for it to finish"
+            ),
         }
     }
 }
@@ -123,6 +181,8 @@ pub enum CompressBlocksStep {
     /// We are about to try again to rewrite blocks that were locked or
     /// changed
     Retry { attempt: usize, blocks: usize },
+    /// We are about to run VACUUM on the blocks table
+    Vacuum,
 }
 
 #[async_trait]
@@ -283,6 +343,15 @@ struct Hash {
     hash: Vec<u8>,
 }
 
+/// A session that waits for a lock
+#[derive(QueryableByName)]
+struct Waiter {
+    #[diesel(sql_type = Integer)]
+    pid: i32,
+    #[diesel(sql_type = Text)]
+    what: String,
+}
+
 async fn is_true(conn: &mut AsyncPgConnection, query: String) -> Result<bool, StoreError> {
     #[derive(QueryableByName)]
     struct Res {
@@ -404,6 +473,12 @@ struct Done {
 struct State {
     progress: CompressBlocksProgress,
     retry: Vec<Vec<u8>>,
+    /// Run VACUUM after rewriting this many bytes of blocks
+    vacuum_every: u64,
+    /// How many bytes of blocks we rewrote since the last VACUUM
+    since_vacuum: u64,
+    /// The size of the table when we started
+    start_size: u64,
 }
 
 /// Compress the blocks in the table `{nsp}.blocks`
@@ -413,23 +488,29 @@ pub(crate) struct BlocksCompressor {
     blocks: String,
     /// How far we got
     progress: String,
+    /// Where VACUUM gets its connection
+    pool: ConnectionPool,
+}
+
+/// The number in the name of the namespace, which is unique in a database
+fn lock_id(nsp: &str) -> Result<i32, StoreError> {
+    nsp.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .map_err(|_| anyhow!("unexpected name for a namespace: {nsp}").into())
 }
 
 impl BlocksCompressor {
-    pub(crate) fn new(nsp: &str) -> Self {
+    pub(crate) fn new(nsp: &str, pool: ConnectionPool) -> Self {
         BlocksCompressor {
             nsp: nsp.to_string(),
             blocks: format!("{nsp}.blocks"),
             progress: format!("{nsp}.compress_blocks_progress"),
+            pool,
         }
     }
 
-    /// The number in the name of the namespace, which is unique in a database
     fn lock_id(&self) -> Result<i32, StoreError> {
-        self.nsp
-            .trim_start_matches(|c: char| !c.is_ascii_digit())
-            .parse()
-            .map_err(|_| anyhow!("unexpected name for a namespace: {}", self.nsp).into())
+        lock_id(&self.nsp)
     }
 
     async fn exists(&self, conn: &mut AsyncPgConnection, table: &str) -> Result<bool, StoreError> {
@@ -514,11 +595,14 @@ impl BlocksCompressor {
             }
             self.add_zstd_column(conn, reporter).await?;
         }
+        self.check_owner(conn).await?;
 
         let mut state = self.start(conn, req.compression, reporter).await?;
+        state.vacuum_every = self.vacuum_every(conn, req).await?;
+        state.start_size = self.total_size(conn).await?;
         let mut pace = Pace::new(req.max_wal_rate);
         while state.progress.next_block <= state.progress.last_block {
-            self.wait_for_replicas(conn, reporter).await?;
+            self.wait_until_clear(conn, reporter, &state).await?;
 
             // Skip over gaps in the block numbers
             let first = number(
@@ -546,6 +630,8 @@ impl BlocksCompressor {
                 })
                 .await?;
             tokio::time::sleep(pace.adapt(done.elapsed, done.wal_bytes)).await;
+            self.vacuum_if_due(conn, reporter, &pace, &mut state)
+                .await?;
         }
 
         // The last blocks might have been deleted while we were working
@@ -559,7 +645,292 @@ impl BlocksCompressor {
         }
 
         self.retry(conn, req, reporter, &mut state, &pace).await?;
+        // Make the space of the last blocks we rewrote available, too
+        if state.since_vacuum > 0 {
+            self.vacuum(conn, reporter, &pace, &mut state, false)
+                .await?;
+        }
         Ok(state.progress)
+    }
+
+    /// Only the owner can run VACUUM on the table, and VACUUM silently skips
+    /// tables that the user may not vacuum
+    async fn check_owner(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        let owner = text(
+            conn,
+            format!(
+                "select case when r.rolsuper or pg_has_role(current_user, c.relowner, 'USAGE')
+                             then '' else pg_get_userbyid(c.relowner)::text end as res
+                   from pg_class c, pg_roles r
+                  where c.oid = '{}'::regclass and r.rolname = current_user",
+                self.blocks
+            ),
+        )
+        .await?;
+        if owner.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "can not compress {}: only its owner {owner} can run VACUUM on it",
+                self.blocks
+            )
+            .into())
+        }
+    }
+
+    /// How many bytes of blocks to rewrite between two runs of VACUUM
+    async fn vacuum_every(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+    ) -> Result<u64, StoreError> {
+        if let Some(bytes) = req.vacuum_every {
+            return Ok(bytes.max(1));
+        }
+        let index = number(
+            conn,
+            format!(
+                "select coalesce(sum(pg_relation_size(i.indexrelid)), 0)::int8 as number
+                   from pg_class c join pg_index i on i.indrelid = c.reltoastrelid
+                  where c.oid = '{}'::regclass",
+                self.blocks
+            ),
+        )
+        .await?;
+        Ok((index.unwrap_or(0) as u64).max(MIN_VACUUM_EVERY))
+    }
+
+    async fn vacuum_if_due(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pace: &Pace,
+        state: &mut State,
+    ) -> Result<(), StoreError> {
+        if state.since_vacuum >= state.vacuum_every {
+            self.vacuum(conn, reporter, pace, state, false).await?;
+        }
+        Ok(())
+    }
+
+    /// Run VACUUM on the blocks table so that later writes reuse the space
+    /// that rewritten blocks took up, and truncate the empty end of its files
+    /// if `truncate` is set. VACUUM gives way to anybody who needs a lock
+    async fn vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pace: &Pace,
+        state: &mut State,
+        truncate: bool,
+    ) -> Result<(), StoreError> {
+        loop {
+            self.wait_for_wraparound_vacuum(conn, reporter).await?;
+            reporter.reached(CompressBlocksStep::Vacuum).await?;
+
+            let start = Instant::now();
+            let wal_start = self.wal_lsn(conn).await?;
+            let waiters = self.try_vacuum(conn, truncate).await?;
+            let wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
+            state.progress.wal_bytes += wal_bytes;
+            if waiters.is_empty() {
+                state.since_vacuum = 0;
+                reporter.message(&format!(
+                    "ran VACUUM on {} in {}s",
+                    self.blocks,
+                    start.elapsed().as_secs()
+                ));
+                tokio::time::sleep(pace.pause(start.elapsed(), wal_bytes)).await;
+                return Ok(());
+            }
+
+            reporter.paused(&CompressBlocksPause::VacuumGaveWay {
+                table: self.blocks.clone(),
+                waiters,
+            })?;
+            while !self.lock_waiters(conn, 0).await?.is_empty() {
+                tokio::time::sleep(VACUUM_WATCH_INTERVAL).await;
+            }
+            tokio::time::sleep(VACUUM_RETRY_INTERVAL).await;
+        }
+    }
+
+    /// Run VACUUM on another connection, and cancel it when anybody waited
+    /// for a lock on the table for longer than `MAX_LOCK_WAIT` since a VACUUM
+    /// we start does not give way like autovacuum. Return who waited
+    async fn try_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        truncate: bool,
+    ) -> Result<Vec<String>, StoreError> {
+        #[derive(QueryableByName)]
+        struct Session {
+            #[diesel(sql_type = Integer)]
+            pid: i32,
+            #[diesel(sql_type = Text)]
+            maintenance_work_mem: String,
+            #[diesel(sql_type = Text)]
+            vacuum_cost_delay: String,
+            #[diesel(sql_type = Text)]
+            statement_timeout: String,
+        }
+
+        let mut vacuum_conn = self.pool.get_permitted().await?;
+        let session: Session = sql_query(
+            "select pg_backend_pid() as pid,
+                    current_setting('maintenance_work_mem') as maintenance_work_mem,
+                    current_setting('vacuum_cost_delay') as vacuum_cost_delay,
+                    current_setting('statement_timeout') as statement_timeout",
+        )
+        .get_result(&mut vacuum_conn)
+        .await?;
+        vacuum_conn
+            .batch_execute(&format!(
+                "set maintenance_work_mem = '{VACUUM_MEMORY}';
+                 set vacuum_cost_delay = {VACUUM_COST_DELAY_MS};
+                 set statement_timeout = 0"
+            ))
+            .await?;
+
+        let vacuum = format!(
+            "{VACUUM_MARKER} vacuum (index_cleanup on, truncate {}) {}",
+            if truncate { "on" } else { "off" },
+            self.blocks
+        );
+        let mut waiting_since: HashMap<i32, Instant> = HashMap::new();
+        let mut gave_way = Vec::new();
+        let res = {
+            let vacuum = vacuum_conn.batch_execute(&vacuum);
+            tokio::pin!(vacuum);
+            loop {
+                tokio::select! {
+                    res = &mut vacuum => break res,
+                    _ = tokio::time::sleep(VACUUM_WATCH_INTERVAL) => {
+                        if !gave_way.is_empty() {
+                            continue;
+                        }
+                        let waiters = self.lock_waiters(conn, session.pid).await?;
+                        let now = Instant::now();
+                        waiting_since.retain(|pid, _| waiters.iter().any(|w| w.pid == *pid));
+                        let mut waited = false;
+                        for waiter in &waiters {
+                            let since = *waiting_since.entry(waiter.pid).or_insert(now);
+                            waited |= now.duration_since(since) >= MAX_LOCK_WAIT;
+                        }
+                        if waited {
+                            self.cancel_vacuum(conn, session.pid).await?;
+                            gave_way = waiters.into_iter().map(|w| w.what).collect();
+                        }
+                    }
+                }
+            }
+        };
+
+        // The connection goes back to the pool
+        let restored = sql_query(
+            "select set_config('maintenance_work_mem', $1, false),
+                    set_config('vacuum_cost_delay', $2, false),
+                    set_config('statement_timeout', $3, false)",
+        )
+        .bind::<Text, _>(&session.maintenance_work_mem)
+        .bind::<Text, _>(&session.vacuum_cost_delay)
+        .bind::<Text, _>(&session.statement_timeout)
+        .execute(&mut vacuum_conn)
+        .await;
+        match res {
+            Ok(()) => restored.map(|_| Vec::new()).map_err(StoreError::from),
+            Err(_) if !gave_way.is_empty() => restored.map(|_| gave_way).map_err(StoreError::from),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The sessions other than `vacuum_pid` that wait for a lock on the
+    /// blocks table or its TOAST table
+    async fn lock_waiters(
+        &self,
+        conn: &mut AsyncPgConnection,
+        vacuum_pid: i32,
+    ) -> Result<Vec<Waiter>, StoreError> {
+        let waiters = sql_query(format!(
+            "select l.pid,
+                    format('session %s (user %s, application %s) waiting for %s',
+                           l.pid, coalesce(a.usename::text, '?'),
+                           coalesce(a.application_name, '?'), l.mode) as what
+               from pg_locks l left join pg_stat_activity a on a.pid = l.pid
+              where l.locktype = 'relation' and not l.granted
+                and l.database = (select oid from pg_database where datname = current_database())
+                and l.relation in (select oid from pg_class where oid = '{blocks}'::regclass
+                                   union all
+                                   select reltoastrelid from pg_class
+                                    where oid = '{blocks}'::regclass)
+                and l.pid <> $1 and l.pid <> pg_backend_pid()
+              order by l.pid",
+            blocks = self.blocks
+        ))
+        .bind::<Integer, _>(vacuum_pid)
+        .load::<Waiter>(conn)
+        .await?;
+        Ok(waiters)
+    }
+
+    async fn cancel_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        pid: i32,
+    ) -> Result<(), StoreError> {
+        sql_query(format!(
+            "select pg_cancel_backend(pid) from pg_stat_activity
+              where pid = $1 and state = 'active' and query like '{VACUUM_MARKER}%'"
+        ))
+        .bind::<Integer, _>(pid)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// An anti-wraparound autovacuum does not give way to us, and a VACUUM
+    /// we start would just wait for it. Without the privileges to see what
+    /// autovacuum does, assume it prevents wraparound if the table is due
+    async fn wait_for_wraparound_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        loop {
+            let pids: Vec<i64> = sql_query(format!(
+                "with rels as (select oid from pg_class where oid = '{blocks}'::regclass
+                               union all
+                               select reltoastrelid from pg_class where oid = '{blocks}'::regclass),
+                      due as (select bool_or(age(c.relfrozenxid)
+                                               > current_setting('autovacuum_freeze_max_age')::int8
+                                             or mxid_age(c.relminmxid)
+                                               > current_setting('autovacuum_multixact_freeze_max_age')::int8)
+                                       as due
+                                from pg_class c where c.oid in (select oid from rels))
+                 select l.pid::int8 as number
+                   from pg_locks l left join pg_stat_activity a on a.pid = l.pid, due
+                  where l.locktype = 'relation' and l.granted
+                    and l.mode = 'ShareUpdateExclusiveLock'
+                    and l.relation in (select oid from rels) and l.pid <> pg_backend_pid()
+                    and case when a.backend_type is null then coalesce(due.due, false)
+                             else a.backend_type = 'autovacuum worker'
+                                  and a.query like '%(to prevent wraparound)%' end",
+                blocks = self.blocks
+            ))
+            .load::<Number>(conn)
+            .await?
+            .into_iter()
+            .filter_map(|n| n.number)
+            .collect();
+            if pids.is_empty() {
+                return Ok(());
+            }
+            reporter.paused(&CompressBlocksPause::Wraparound {
+                table: self.blocks.clone(),
+                pids,
+            })?;
+            tokio::time::sleep(PAUSE_INTERVAL).await;
+        }
     }
 
     /// Add the column for compressed blocks, and try that several times if
@@ -683,6 +1054,9 @@ impl BlocksCompressor {
         Ok(Some(State {
             progress,
             retry: row.retry,
+            vacuum_every: MIN_VACUUM_EVERY,
+            since_vacuum: 0,
+            start_size: 0,
         }))
     }
 
@@ -693,6 +1067,55 @@ impl BlocksCompressor {
         )
         .await?;
         Ok(lsn.unwrap_or(0) as u64)
+    }
+
+    /// Wait until nothing keeps us from writing more
+    async fn wait_until_clear(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &State,
+    ) -> Result<(), StoreError> {
+        self.wait_for_replicas(conn, reporter).await?;
+        self.wait_for_growth(conn, reporter, state).await
+    }
+
+    async fn total_size(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
+        let size = number(
+            conn,
+            format!(
+                "select pg_total_relation_size('{}')::int8 as number",
+                self.blocks
+            ),
+        )
+        .await?;
+        Ok(size.unwrap_or(0) as u64)
+    }
+
+    /// The table should grow by no more than what we rewrite between two
+    /// runs of VACUUM. If it grows by much more, VACUUM is not doing its job
+    async fn wait_for_growth(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &State,
+    ) -> Result<(), StoreError> {
+        let limit = state
+            .start_size
+            .saturating_add(state.vacuum_every.saturating_mul(2));
+        loop {
+            let size = self.total_size(conn).await?;
+            if size <= limit {
+                return Ok(());
+            }
+            reporter.paused(&CompressBlocksPause::Growth {
+                table: self.blocks.clone(),
+                start: state.start_size,
+                size,
+                limit,
+            })?;
+            tokio::time::sleep(PAUSE_INTERVAL).await;
+        }
     }
 
     async fn wait_for_replicas(
@@ -803,6 +1226,7 @@ impl BlocksCompressor {
                     progress.old_bytes += done.old_bytes;
                     progress.new_bytes += done.new_bytes;
                     progress.wal_bytes += done.wal_bytes;
+                    state.since_vacuum += done.old_bytes;
                     return Ok(done);
                 }
             }
@@ -988,13 +1412,14 @@ impl BlocksCompressor {
                 .await?;
             let hashes = state.retry.clone();
             for hashes in hashes.chunks(MAX_BATCH_SIZE as usize) {
-                self.wait_for_replicas(conn, reporter).await?;
+                self.wait_until_clear(conn, reporter, state).await?;
                 let batch = Batch::Hashes(hashes);
                 let done = self
                     .rewrite(conn, req.compression, reporter, &batch, state)
                     .await?;
                 reporter.progress(&state.progress);
                 tokio::time::sleep(pace.pause(done.elapsed, done.wal_bytes)).await;
+                self.vacuum_if_due(conn, reporter, pace, state).await?;
             }
         }
 
@@ -1146,7 +1571,7 @@ mod tests {
 
     #[test]
     fn lock_id_is_number_of_chain() {
-        assert_eq!(17, BlocksCompressor::new("chain17").lock_id().unwrap());
-        BlocksCompressor::new("public").lock_id().unwrap_err();
+        assert_eq!(17, lock_id("chain17").unwrap());
+        lock_id("public").unwrap_err();
     }
 }

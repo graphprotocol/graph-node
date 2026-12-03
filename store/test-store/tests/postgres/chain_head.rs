@@ -11,6 +11,7 @@ use graph::futures03::future::{BoxFuture, FutureExt as _};
 use graph::prelude::alloy::primitives::{Address, B256};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use graph::cheap_clone::CheapClone;
 use graph::prelude::alloy;
@@ -764,6 +765,7 @@ fn compress_request(compression: BlockCompression) -> CompressBlocksRequest {
     CompressBlocksRequest {
         compression,
         max_wal_rate: 1_000_000_000_000,
+        vacuum_every: None,
     }
 }
 
@@ -1659,6 +1661,90 @@ fn resume_compressing_blocks() {
             format!("delete from {nsp}.blocks where number >= 100"),
         )
         .await;
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn vacuum_gives_way_to_others() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Our VACUUM has to wait for a lock, and then somebody else asks for
+        // a lock that conflicts with it
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(&format!(
+                "begin; lock table {nsp}.blocks in share update exclusive mode"
+            ))
+            .await
+            .unwrap();
+        let asked: Arc<std::sync::Mutex<Option<Instant>>> = Default::default();
+        let task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> = Default::default();
+        let mut reporter = TestReporter::with_hook({
+            let (store, nsp, asked, task) = (
+                store.cheap_clone(),
+                nsp.clone(),
+                asked.clone(),
+                task.clone(),
+            );
+            move |step| {
+                let mut task = task.lock().unwrap();
+                if step == CompressBlocksStep::Vacuum && task.is_none() {
+                    let (store, nsp, asked) = (store.cheap_clone(), nsp.clone(), asked.clone());
+                    *task = Some(tokio::spawn(async move {
+                        let mut conn = store.get_conn_for_test().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        *asked.lock().unwrap() = Some(Instant::now());
+                        conn.batch_execute(&format!(
+                            "begin;
+                             set local application_name = 'compress-test-waiter';
+                             lock table {nsp}.blocks in access exclusive mode;
+                             rollback"
+                        ))
+                        .await
+                        .unwrap();
+                    }));
+                }
+                async { Ok(()) }.boxed()
+            }
+        });
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            store.compress_blocks(&req, &mut reporter),
+        )
+        .await;
+        let stopped = Instant::now();
+        holder.batch_execute("rollback").await.unwrap();
+        let waiter = task.lock().unwrap().take();
+        waiter.expect("VACUUM started").await.unwrap();
+
+        let err = res
+            .expect("VACUUM did not give way within 15s")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("compress-test-waiter"), "{err}");
+        let asked = asked.lock().unwrap().expect("the waiter asked for a lock");
+        let waited = stopped.duration_since(asked);
+        assert!(waited < Duration::from_secs(5), "waited for {waited:?}");
+        let running = names(
+            &store,
+            "select pid::text as name from pg_stat_activity
+              where state = 'active' and query like '/* graph-node compress-blocks */%'"
+                .to_string(),
+        )
+        .await;
+        assert_eq!(Vec::<String>::new(), running);
         reset_compress_blocks(&store, &nsp).await;
     })
 }
