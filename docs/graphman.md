@@ -7,6 +7,7 @@
 - [Unused Remove](#unused-remove)
 - [Drop](#drop)
 - [Chain Check Blocks](#check-blocks)
+- [Chain Compress Blocks](#chain-compress-blocks)
 - [Chain Call Cache Remove](#chain-call-cache-remove)
 
 <a id="info"></a>
@@ -363,6 +364,85 @@ Inspect a block range, deleting any duplicated blocks:
 Inspect all blocks after block `13000000`:
 
     graphman --config config.toml chain check-blocks mainnet by-range --from 13000000
+
+<a id="chain-compress-blocks"></a>
+# ⌘ Chain Compress Blocks
+
+### SYNOPSIS
+
+    Compress blocks that are already in the block cache
+
+    USAGE:
+        graphman --config <config> chain compress-blocks <chain-name> <SUBCOMMAND>
+
+    ARGS:
+        <chain-name>    Chain name (must be an existing chain, see 'chain list')
+
+    SUBCOMMANDS:
+        run         Rewrite the blocks with the given compression, or continue a run that did not finish
+        status      Show how far the last run got
+
+### DESCRIPTION
+
+The `block_compression` setting (see [config.md](config.md)) only affects blocks that are written after it has
+been set. The `compress-blocks` command compresses the blocks that are already in the block cache. It can be run
+while the chain is in use. Set `block_compression` first so that new blocks are compressed, too.
+
+Before running it, make sure that every node that uses the chain runs a version of `graph-node` that can read
+compressed blocks, and that the database user `graphman` connects as owns the chain's `blocks` table, since only
+the owner can run `VACUUM` on it. The command adds the column `data_zstd` to the `blocks` table if it is
+missing, which locks the table for a moment. Do not drop that column by hand while a node is running, since the
+node might use it.
+
+`run` rewrites each block where it is stored, a batch at a time and in order of block number, and records how far
+it got. It can be stopped at any point; running it again continues where it left off, unless it is run with a
+different compression, which starts again from the first block. Every compressed block is checked to uncompress to
+the original before it is written. A block that a node changes or locks while the command works on it keeps what
+the node wrote, and is tried again at the end; blocks that are still locked or changed after a few attempts are
+left as they are, and running the command again rewrites them. `status` shows how far the last run got.
+
+Rewriting blocks frees the space that the old blocks took up inside the table, and the command runs `VACUUM` every
+so often so that later writes reuse that space. The table therefore grows by at most about twice the amount of
+blocks rewritten between two runs of `VACUUM`; if it grows by more, the command pauses and says so. The files of
+the table do not get smaller, but the space inside them is reused for new blocks.
+
+To limit the load on the database, the command limits how much WAL the server writes per second while it works,
+and pauses while replicas fall behind. That limit counts all WAL the server writes, not only the command's own.
+The `VACUUM` it runs stops when another session waits more than a second for a lock on the table, and tries
+again once nobody waits. Writing a batch never waits for a block that a node has locked.
+
+### COSTS
+
+- Rewriting blocks writes much more WAL than the compressed blocks take up: about 1.6 times the old size of the
+  rewritten blocks in a test with 20 GB of blocks. Replicas, WAL archives and backups that keep WAL get all of it.
+- At the default `--max-rate` of 20 MB/s that means about 22 hours per TB of blocks, again measured on test
+  data: the time is roughly the old size of the blocks times 1.6, divided by `--max-rate`.
+- The disk needs room for the table to grow by up to twice `--vacuum-every`, and `pg_wal` room for the WAL
+  written until the next checkpoint and for any WAL that replication slots or archiving hold back.
+- Filesystem snapshots and incremental backups keep the old blocks, so the space on their disks is only freed
+  once they expire.
+
+### UNDO
+
+Set `block_compression = "none"` on every node so that new blocks are stored uncompressed, then run
+`run --compression none`, which writes compressed blocks back uncompressed. That needs room for the uncompressed
+blocks again.
+
+### OPTIONS
+
+`run` has these options:
+
+- `--compression`: how to store the blocks, see `block_compression`; `none` uncompresses compressed blocks.
+  The default is `zstd:1`
+- `--max-rate`: how many MB of WAL the server may write per second at most. The default is 20
+- `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is the size of the index of
+  the TOAST table of the `blocks` table, but at least 1 GiB, since each `VACUUM` reads all of that index
+
+### EXAMPLES
+
+Compress all blocks for mainnet:
+
+    graphman --config config.toml chain compress-blocks mainnet run
 
 <a id="chain-call-cache-remove"></a>
 # ⌘ Chain Call Cache Remove
