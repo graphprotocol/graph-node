@@ -371,6 +371,14 @@ fn wal_file_end(name: &str, segment_size: u64) -> Option<u64> {
     Some((high << 32) + (segment + 1) * segment_size)
 }
 
+/// Why our VACUUM gave way
+enum GaveWay {
+    /// These sessions waited for a lock on the table
+    Waiters(Vec<String>),
+    /// Replication slots or the WAL archiver hold back too much WAL
+    WalBacklog(Vec<String>),
+}
+
 /// What the WAL archiver reports
 #[derive(QueryableByName)]
 struct Archiver {
@@ -984,10 +992,12 @@ impl BlocksCompressor {
 
             let start = Instant::now();
             let wal_start = self.wal_lsn(conn).await?;
-            let waiters = self.try_vacuum(conn, reporter, truncate).await?;
+            let gave_way = self
+                .try_vacuum(conn, reporter, truncate, state.max_wal_backlog)
+                .await?;
             let wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
             state.progress.wal_bytes += wal_bytes;
-            if waiters.is_empty() {
+            let Some(gave_way) = gave_way else {
                 let rewritten = state.rows_since_vacuum;
                 state.since_vacuum = 0;
                 state.rows_since_vacuum = 0;
@@ -1003,28 +1013,39 @@ impl BlocksCompressor {
                 };
                 tokio::time::sleep(pace.pause(start.elapsed(), wal_bytes)).await;
                 return Ok(held);
-            }
+            };
 
-            reporter.paused(&CompressBlocksPause::VacuumGaveWay {
-                table: self.blocks.clone(),
-                waiters,
-            })?;
-            while !self.lock_waiters(conn, 0).await?.is_empty() {
-                tokio::time::sleep(VACUUM_WATCH_INTERVAL).await;
+            match gave_way {
+                GaveWay::Waiters(waiters) => {
+                    reporter.paused(&CompressBlocksPause::VacuumGaveWay {
+                        table: self.blocks.clone(),
+                        waiters,
+                    })?;
+                    while !self.lock_waiters(conn, 0).await?.is_empty() {
+                        tokio::time::sleep(VACUUM_WATCH_INTERVAL).await;
+                    }
+                    tokio::time::sleep(VACUUM_RETRY_INTERVAL).await;
+                }
+                GaveWay::WalBacklog(holders) => {
+                    reporter.paused(&CompressBlocksPause::WalBacklog(holders))?;
+                    tokio::time::sleep(PAUSE_INTERVAL).await;
+                    self.wait_for_wal(conn, reporter, state.max_wal_backlog)
+                        .await?;
+                }
             }
-            tokio::time::sleep(VACUUM_RETRY_INTERVAL).await;
         }
     }
 
-    /// Run VACUUM and cancel it once anybody waited `MAX_LOCK_WAIT` for a lock
-    /// on the table; return who waited. Its connection leaves the pool, so a
-    /// VACUUM we stop watching never holds up whoever gets that connection next
+    /// Run VACUUM, cancelling it once anybody waited `MAX_LOCK_WAIT` for a lock or
+    /// slots or the archiver hold more than `max_wal_backlog` of WAL; return why.
+    /// Its connection leaves the pool, so a stopped VACUUM never holds it up later
     async fn try_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
         truncate: bool,
-    ) -> Result<Vec<String>, StoreError> {
+        max_wal_backlog: u64,
+    ) -> Result<Option<GaveWay>, StoreError> {
         let mut vacuum_conn = self.pool.get_permitted().await?.detach();
         let pid = sql_query("select pg_backend_pid()::int8 as number")
             .get_result::<Number>(&mut vacuum_conn)
@@ -1060,7 +1081,7 @@ impl BlocksCompressor {
         /// How watching our VACUUM ended
         enum Watched {
             Finished(Result<(), diesel::result::Error>),
-            GiveWay(Vec<String>),
+            GiveWay(GaveWay),
             Failed(StoreError),
         }
 
@@ -1072,23 +1093,30 @@ impl BlocksCompressor {
             tokio::select! {
                 res = &mut vacuum => break Watched::Finished(res),
                 _ = tokio::time::sleep(VACUUM_WATCH_INTERVAL) => {
-                    match self.watch_vacuum(conn, reporter, pid, &mut waiting_since).await {
+                    let watch = self.watch_vacuum(
+                        conn,
+                        reporter,
+                        pid,
+                        &mut waiting_since,
+                        max_wal_backlog,
+                    );
+                    match watch.await {
                         Ok(None) => {}
-                        Ok(Some(waiters)) => break Watched::GiveWay(waiters),
+                        Ok(Some(gave_way)) => break Watched::GiveWay(gave_way),
                         Err(e) => break Watched::Failed(e),
                     }
                 }
             }
         };
         let res = match watched {
-            Watched::Finished(res) => res.map(|()| Vec::new()).map_err(StoreError::from),
-            Watched::GiveWay(waiters) => {
+            Watched::Finished(res) => res.map(|()| None).map_err(StoreError::from),
+            Watched::GiveWay(gave_way) => {
                 let cancelled = self.cancel_vacuum(conn, pid).await;
                 let ended = tokio::time::timeout(CANCEL_WAIT, &mut vacuum).await;
                 match (cancelled, ended) {
                     // Our VACUUM finished before the cancel reached it
-                    (Ok(()), Ok(Ok(()))) => Ok(Vec::new()),
-                    (Ok(()), Ok(Err(_))) => Ok(waiters),
+                    (Ok(()), Ok(Ok(()))) => Ok(None),
+                    (Ok(()), Ok(Err(_))) => Ok(Some(gave_way)),
                     (Err(e), _) => Err(e),
                     (Ok(()), Err(_)) => Err(anyhow!(
                         "our VACUUM did not stop within {}s of cancelling it",
@@ -1119,14 +1147,15 @@ impl BlocksCompressor {
     }
 
     /// Check whether our VACUUM, running as `pid`, needs to give way, and
-    /// return who waited for it if it does
+    /// return why if it does
     async fn watch_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
         pid: i32,
         waiting_since: &mut HashMap<i32, Instant>,
-    ) -> Result<Option<Vec<String>>, StoreError> {
+        max_wal_backlog: u64,
+    ) -> Result<Option<GaveWay>, StoreError> {
         reporter.reached(CompressBlocksStep::VacuumRunning).await?;
         let waiters = self.lock_waiters(conn, pid).await?;
         let now = Instant::now();
@@ -1136,7 +1165,12 @@ impl BlocksCompressor {
             let since = *waiting_since.entry(waiter.pid).or_insert(now);
             waited |= now.duration_since(since) >= MAX_LOCK_WAIT;
         }
-        Ok(waited.then(|| waiters.into_iter().map(|w| w.what).collect()))
+        if waited {
+            let waiters = waiters.into_iter().map(|w| w.what).collect();
+            return Ok(Some(GaveWay::Waiters(waiters)));
+        }
+        let holders = self.wal_backlog(conn, max_wal_backlog).await?;
+        Ok((!holders.is_empty()).then_some(GaveWay::WalBacklog(holders)))
     }
 
     /// The sessions other than `vacuum_pid` that wait for a lock on the

@@ -2496,6 +2496,79 @@ fn vacuum_elsewhere_does_not_hold_back_cleanup() {
 }
 
 #[test]
+fn stop_vacuum_when_a_slot_holds_wal() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let mut holder = block_vacuum(&store, &nsp).await;
+
+        // While our VACUUM waits for the lock, a slot that nobody reads
+        // starts to keep WAL
+        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reporter = TestReporter::with_hook({
+            let (store, created) = (store.cheap_clone(), created.clone());
+            move |step| {
+                let (store, created) = (store.cheap_clone(), created.clone());
+                async move {
+                    if step == CompressBlocksStep::VacuumRunning
+                        && !created.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        execute(
+                            &store,
+                            "select pg_create_physical_replication_slot('compress_blocks_vacuum_test', true)"
+                                .to_string(),
+                        )
+                        .await;
+                        execute(
+                            &store,
+                            "select pg_logical_emit_message(false, 'compress-test', 'x')".to_string(),
+                        )
+                        .await;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            max_wal_backlog: 1,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            store.compress_blocks(&req, &mut reporter),
+        )
+        .await;
+
+        let running = wait_for_vacuum_to_stop(&store, Duration::ZERO).await;
+        holder.batch_execute("rollback").await.unwrap();
+        if std::sync::atomic::AtomicBool::load(&created, std::sync::atomic::Ordering::SeqCst) {
+            execute(
+                &store,
+                "select pg_drop_replication_slot('compress_blocks_vacuum_test')".to_string(),
+            )
+            .await;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        let err = res
+            .expect("VACUUM did not stop for the WAL the slot holds")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("replication slot compress_blocks_vacuum_test holds"),
+            "{err}"
+        );
+        assert_eq!(Vec::<String>::new(), running);
+    })
+}
+
+#[test]
 fn pause_while_a_slot_holds_wal() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
