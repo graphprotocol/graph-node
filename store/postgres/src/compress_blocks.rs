@@ -50,6 +50,10 @@ const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
 
 const MB: u64 = 1_000_000;
 
+/// The table that a database migration creates for the progress of each
+/// chain's run
+const PROGRESS_TABLE: &str = "public.compress_blocks_progress";
+
 /// How long to wait before checking whether a reason to pause went away
 const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -432,7 +436,7 @@ impl BlocksCompressor {
             .ok_or_else(|| anyhow!("the blocks in {nsp} are shared with other chains"))?
             .to_string();
         Ok(BlocksCompressor {
-            progress: format!("{nsp}.compress_blocks_progress"),
+            progress: PROGRESS_TABLE.to_string(),
             nsp,
             blocks,
             storage,
@@ -499,9 +503,7 @@ impl BlocksCompressor {
         &self,
         conn: &mut AsyncPgConnection,
     ) -> Result<CompressBlocksStatus, StoreError> {
-        if !self.exists(conn, &self.progress).await? {
-            return Ok(CompressBlocksStatus::NotStarted);
-        }
+        self.check_progress_table(conn).await?;
         Ok(match self.load(conn).await? {
             None => CompressBlocksStatus::NotStarted,
             Some(state) if Self::is_unfinished(&state) => {
@@ -509,6 +511,22 @@ impl BlocksCompressor {
             }
             Some(state) => CompressBlocksStatus::Finished(state.progress),
         })
+    }
+
+    /// graphman does not run database migrations, and the table for the
+    /// progress is missing until something else does
+    async fn check_progress_table(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        if self.exists(conn, &self.progress).await? {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "the table {} is missing since the database migrations of this version of \
+             graph-node have not run yet; graphman does not run them itself, so run \
+             `graphman --config <config> database migrate` or start a graph-node of this \
+             version first",
+            self.progress
+        )
+        .into())
     }
 
     fn is_unfinished(state: &State) -> bool {
@@ -534,6 +552,7 @@ impl BlocksCompressor {
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
+        self.check_progress_table(conn).await?;
         if !self.storage.has_zstd_column(conn).await? {
             if req.compression == BlockCompression::None {
                 reporter.message(&format!("{} has no compressed blocks", self.blocks));
@@ -586,10 +605,14 @@ impl BlocksCompressor {
         // The last blocks might have been deleted while we were working
         if state.progress.next_block <= state.progress.last_block {
             state.progress.next_block = state.progress.last_block + 1;
-            sql_query(format!("update {} set next_block = $1", self.progress))
-                .bind::<BigInt, _>(state.progress.next_block)
-                .execute(conn)
-                .await?;
+            sql_query(format!(
+                "update {} set next_block = $1 where namespace = $2",
+                self.progress
+            ))
+            .bind::<BigInt, _>(state.progress.next_block)
+            .bind::<Text, _>(&self.nsp)
+            .execute(conn)
+            .await?;
             reporter.progress(&state.progress);
         }
 
@@ -893,18 +916,6 @@ impl BlocksCompressor {
         compression: BlockCompression,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<State, StoreError> {
-        conn.batch_execute(&format!(
-            "create table if not exists {} (
-               next_block  int8 not null,
-               last_block  int8 not null,
-               compression text not null,
-               retry       bytea[] not null default '{{}}',
-               skipped     int8 not null default 0,
-               failed      int8 not null default 0
-             )",
-            self.progress
-        ))
-        .await?;
         if let Some(state) = self.load(conn).await?
             && state.progress.compression == compression
             && Self::is_unfinished(&state)
@@ -917,14 +928,20 @@ impl BlocksCompressor {
         }
 
         conn.transaction::<_, StoreError, _>(async |conn| {
-            conn.batch_execute(&format!("delete from {}", self.progress))
-                .await?;
             sql_query(format!(
-                "insert into {}(next_block, last_block, compression)
-                 select coalesce(min(number), 0), coalesce(max(number), -1), $1 from {}",
+                "delete from {} where namespace = $1",
+                self.progress
+            ))
+            .bind::<Text, _>(&self.nsp)
+            .execute(conn)
+            .await?;
+            sql_query(format!(
+                "insert into {}(namespace, next_block, last_block, compression)
+                 select $2, coalesce(min(number), 0), coalesce(max(number), -1), $1 from {}",
                 self.progress, self.blocks
             ))
             .bind::<Text, _>(compression.to_string())
+            .bind::<Text, _>(&self.nsp)
             .execute(conn)
             .await?;
             Ok(())
@@ -932,14 +949,16 @@ impl BlocksCompressor {
         .await?;
         self.load(conn)
             .await?
-            .ok_or_else(|| anyhow!("{} is empty", self.progress).into())
+            .ok_or_else(|| anyhow!("{} has no row for {}", self.progress, self.nsp).into())
     }
 
     async fn load(&self, conn: &mut AsyncPgConnection) -> Result<Option<State>, StoreError> {
         let row = sql_query(format!(
-            "select next_block, last_block, compression, retry, skipped, failed from {}",
+            "select next_block, last_block, compression, retry, skipped, failed
+               from {} where namespace = $1",
             self.progress
         ))
+        .bind::<Text, _>(&self.nsp)
         .load::<ProgressRow>(conn)
         .await?
         .into_iter()
@@ -1266,12 +1285,14 @@ impl BlocksCompressor {
 
             sql_query(format!(
                 "update {} set next_block = coalesce($1, next_block), retry = $2,
-                               failed = failed + $3",
+                               failed = failed + $3
+                  where namespace = $4",
                 self.progress
             ))
             .bind::<Nullable<BigInt>, _>(next_block)
             .bind::<Array<Bytea>, _>(&done.retry)
             .bind::<BigInt, _>(failed as i64)
+            .bind::<Text, _>(&self.nsp)
             .execute(conn)
             .await?;
             Ok(done)
@@ -1326,10 +1347,11 @@ impl BlocksCompressor {
                  each time we tried to rewrite them; run this again to rewrite them"
             ));
             sql_query(format!(
-                "update {} set retry = '{{}}', skipped = $1",
+                "update {} set retry = '{{}}', skipped = $1 where namespace = $2",
                 self.progress
             ))
             .bind::<BigInt, _>(skipped as i64)
+            .bind::<Text, _>(&self.nsp)
             .execute(conn)
             .await?;
             state.retry.clear();

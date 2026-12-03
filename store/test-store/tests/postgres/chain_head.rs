@@ -782,7 +782,7 @@ async fn compress_blocks(
 async fn reset_compress_blocks(store: &DieselChainStore, namespace: &str) {
     execute(
         store,
-        format!("drop table if exists {namespace}.compress_blocks_progress"),
+        format!("delete from public.compress_blocks_progress where namespace = '{namespace}'"),
     )
     .await;
 }
@@ -1412,11 +1412,9 @@ fn compress_blocks_in_place() {
             assert_eq!(None, raw.data_zstd);
             assert_eq!(read, read_stored_blocks(&store, &chain).await);
 
-            // The blocks stay where they are, and only the progress is new
-            let mut exp = tables_before;
-            exp.push("compress_blocks_progress".to_string());
-            exp.sort();
-            assert_eq!(exp, tables(&store, &nsp).await);
+            // The blocks stay where they are, and nothing is added to the
+            // chain's schema
+            assert_eq!(tables_before, tables(&store, &nsp).await);
             assert_eq!(file, blocks_file(&store, &nsp).await);
             let CompressBlocksStatus::Finished(status) =
                 store.compress_blocks_status().await.unwrap()
@@ -1841,6 +1839,44 @@ fn give_up_rather_than_queue_for_the_table() {
         assert!(err.contains("lock timeout"), "{err}");
         assert!(waited < Duration::from_secs(5), "gave up after {waited:?}");
         reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn compress_blocks_needs_migration() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // graphman does not run database migrations, so the table for the
+        // progress can be missing
+        execute(
+            &store,
+            "alter table public.compress_blocks_progress rename to compress_blocks_progress_hidden"
+                .to_string(),
+        )
+        .await;
+        let run = store
+            .compress_blocks(
+                &compress_request(BlockCompression::Zstd(1)),
+                &mut TestReporter::default(),
+            )
+            .await;
+        let status = store.compress_blocks_status().await;
+        execute(
+            &store,
+            "alter table public.compress_blocks_progress_hidden rename to compress_blocks_progress"
+                .to_string(),
+        )
+        .await;
+
+        for err in [run.unwrap_err(), status.unwrap_err()] {
+            assert!(err.to_string().contains("database migrate"), "{err}");
+        }
+        assert!(!raw_block(&store, &nsp, &BLOCK_ONE).await.is_compressed());
     })
 }
 

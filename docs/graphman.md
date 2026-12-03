@@ -390,9 +390,11 @@ while the chain is in use. Set `block_compression` first so that new blocks are 
 
 Before running it, make sure that every node that uses the chain runs a version of `graph-node` that can read
 compressed blocks, and that the database user `graphman` connects as owns the chain's `blocks` table, since only
-the owner can run `VACUUM` on it. The command adds the column `data_zstd` to the `blocks` table if it is
-missing, which locks the table for a moment. Do not drop that column by hand while a node is running, since the
-node might use it.
+the owner can run `VACUUM` on it. The command keeps track of how far it got in a table that the database
+migrations of this version of `graph-node` create; `graphman` does not run migrations itself, so start a node of
+this version, or run `graphman database migrate`, first. The command adds the column `data_zstd` to the
+`blocks` table if it is missing, which locks the table for a moment. Do not drop that column by hand while a
+node is running, since the node might use it.
 
 `run` rewrites each block where it is stored, a batch at a time and in order of block number, and records how far
 it got. It can be stopped at any point; running it again continues where it left off, unless it is run with a
