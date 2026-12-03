@@ -51,6 +51,8 @@ const VACUUM_COST_DELAY_MS: u64 = 2;
 /// there, and how long we wait for our VACUUM to stop after cancelling it
 const CLIENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// How long we clean up after the user pressed Ctrl-C at most
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Marks the statement of our VACUUM so that we never cancel anything else
 const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
 
@@ -160,6 +162,8 @@ pub enum CompressBlocksStep {
     /// Our VACUUM is running, and we are about to check whether it needs to
     /// give way
     VacuumRunning,
+    /// The user pressed Ctrl-C, and we are about to clean up
+    Stopping,
 }
 
 #[async_trait]
@@ -439,17 +443,22 @@ impl CloseOnDrop {
             .expect("the connection is there until released")
     }
 
-    /// Put the connection back in the pool
+    /// Put the connection back in the pool unless it was closed
     fn release(mut self) {
         self.0.take();
+    }
+
+    /// Close the connection now
+    fn close(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
     }
 }
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        if let Some(conn) = self.0.take() {
-            drop(conn.detach());
-        }
+        self.close();
     }
 }
 
@@ -589,7 +598,7 @@ impl BlocksCompressor {
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
         let mut conn = CloseOnDrop(Some(conn));
-        let res = self.run_on(conn.get(), req, reporter).await;
+        let res = self.run_on(&mut conn, req, reporter).await;
         conn.release();
         res
     }
@@ -607,33 +616,61 @@ impl BlocksCompressor {
         conn.get()
             .batch_execute(&format!("set role \"{role}\""))
             .await?;
-        let res = self.run_on(conn.get(), req, reporter).await;
-        conn.get().batch_execute("reset role").await?;
+        let res = self.run_on(&mut conn, req, reporter).await;
+        if let Some(open) = conn.0.as_mut() {
+            open.batch_execute("reset role").await?;
+        }
         conn.release();
         res
     }
 
     async fn run_on(
         &self,
-        conn: &mut AsyncPgConnection,
+        conn: &mut CloseOnDrop,
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
-        self.lock(conn).await?;
+        self.lock(conn.get()).await?;
         let res = tokio::select! {
-            res = self.run_locked(conn, req, reporter) => res,
+            res = self.run_locked(conn.get(), req, reporter) => res,
             () = interrupted(&self.logger) => {
-                // Every batch saves the progress as it is written, so only
-                // a VACUUM can be left to stop
-                let msg = "interrupted; the progress of every batch written so far is saved, \
-                           and running the command again continues from there";
-                match self.cancel_dropped_vacuum().await {
-                    Ok(()) => Err(anyhow!(msg).into()),
-                    Err(e) => Err(anyhow!("{msg}; cancelling our VACUUM failed: {e:#}").into()),
-                }
+                return self.stop_after_interrupt(conn, reporter).await;
             }
         };
-        self.unlock(conn, res).await
+        self.unlock(conn.get(), res).await
+    }
+
+    /// Cancel our VACUUM and release the lock after the user pressed Ctrl-C;
+    /// every batch saved its progress when it was written. If that takes too
+    /// long or the user presses Ctrl-C again, close the connection instead
+    async fn stop_after_interrupt<R>(
+        &self,
+        conn: &mut CloseOnDrop,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<R, StoreError> {
+        let msg = "interrupted; the progress of every batch written so far is saved, and \
+                   running the command again continues from there";
+        let cleanup = async {
+            reporter.reached(CompressBlocksStep::Stopping).await?;
+            let res = match self.cancel_dropped_vacuum().await {
+                Ok(()) => Err(anyhow!(msg).into()),
+                Err(e) => Err(anyhow!("{msg}; cancelling our VACUUM failed: {e:#}").into()),
+            };
+            self.unlock(conn.get(), res).await
+        };
+        let gave_up = tokio::select! {
+            res = tokio::time::timeout(STOP_TIMEOUT, cleanup) => match res {
+                Ok(res) => return res,
+                Err(_) => format!("cleaning up took more than {}s", STOP_TIMEOUT.as_secs()),
+            },
+            () = interrupted(&self.logger) => "Ctrl-C was pressed again".to_string(),
+        };
+        conn.close();
+        Err(anyhow!(
+            "{msg}; {gave_up}, so we closed the connection without cleaning up, and the \
+             server releases our lock and stops our VACUUM once it notices"
+        )
+        .into())
     }
 
     async fn run_locked(

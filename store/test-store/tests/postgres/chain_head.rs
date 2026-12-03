@@ -1958,6 +1958,111 @@ fn stop_vacuum_on_ctrl_c() {
     })
 }
 
+/// Send SIGINT to this process, which a run that listens for Ctrl-C catches
+#[cfg(unix)]
+fn press_ctrl_c() {
+    let pid = std::process::id().to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Press Ctrl-C once the first batch is written, and keep the run from going
+/// on until it notices. Then do `stopping` while it cleans up
+#[cfg(unix)]
+fn interrupt_after_first_batch(
+    stopping: impl Fn() -> BoxFuture<'static, Result<(), StoreError>> + Send + 'static,
+) -> TestReporter {
+    let mut pressed = false;
+    TestReporter::with_hook(move |step| match step {
+        CompressBlocksStep::Written { .. } if !pressed => {
+            pressed = true;
+            press_ctrl_c();
+            tokio::time::sleep(Duration::from_secs(60)).map(Ok).boxed()
+        }
+        CompressBlocksStep::Stopping => stopping(),
+        _ => async { Ok(()) }.boxed(),
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn give_up_cleaning_up_after_ctrl_c() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Cleaning up hangs, as it does when the database stops answering
+        let mut reporter = interrupt_after_first_batch(|| std::future::pending().boxed());
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(60),
+            store.compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter),
+        )
+        .await;
+        let waited = start.elapsed();
+
+        // Closing the connection released the lock, so another run works
+        let mut rerun = Err(StoreError::Unknown(anyhow!("never ran")));
+        for _ in 0..50 {
+            rerun = compress_blocks(&store, BlockCompression::Zstd(1)).await;
+            if !rerun
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("another process"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("interrupted"), "{err}");
+        assert!(err.contains("30s"), "{err}");
+        assert!(waited < Duration::from_secs(40), "stopped after {waited:?}");
+        rerun.unwrap();
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_twice_stops_at_once() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Cleaning up hangs, and the user presses Ctrl-C again
+        let mut reporter = interrupt_after_first_batch(|| {
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                press_ctrl_c();
+                std::future::pending().await
+            }
+            .boxed()
+        });
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(20),
+            store.compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter),
+        )
+        .await;
+        let waited = start.elapsed();
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("Ctrl-C was pressed again"), "{err}");
+        assert!(waited < Duration::from_secs(10), "stopped after {waited:?}");
+    })
+}
+
 #[test]
 fn compress_blocks_adds_column() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];

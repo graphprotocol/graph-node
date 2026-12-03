@@ -424,8 +424,10 @@ again once nobody waits. Writing a batch never waits for a block that a node has
 with an error rather than wait more than 2 seconds for a lock on the table, since everybody who needs a
 conflicting lock would have to wait behind it; running it again continues where it stopped. Pressing Ctrl-C
 stops the command after it has cancelled its `VACUUM`; each batch saves its progress when it is written, so
-nothing more is lost than the batch being written. If the command dies without cancelling it, the server stops
-the `VACUUM` within a few seconds on systems where Postgres supports `client_connection_check_interval`.
+nothing more is lost than the batch being written. If cleaning up takes more than 30 seconds, for example because
+the database does not answer, or Ctrl-C is pressed again, the command stops at once and closes its connection. If
+the command dies without cancelling its `VACUUM`, the server stops it within a few seconds on systems where
+Postgres supports `client_connection_check_interval`.
 
 ### COSTS
 
