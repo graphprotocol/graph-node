@@ -24,12 +24,10 @@ const INITIAL_BATCH_SIZE: i64 = 10;
 /// How long we want one batch to take
 const BATCH_DURATION: Duration = Duration::from_secs(1);
 
-/// Queries that need a conflicting lock wait while we wait for a lock, so give
-/// up quickly and try again later. This must be longer than the default
+/// Queries that need a conflicting lock queue behind us while we wait for a
+/// lock, so give up quickly. This must be longer than the default
 /// `deadlock_timeout` of 1s, or Postgres won't cancel autovacuum for us
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-const LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_LOCK_ATTEMPTS: usize = 60;
 
 /// How often to try again to rewrite blocks that were locked or changed when
 /// we first tried, and how long to wait before each new attempt
@@ -54,9 +52,6 @@ const MB: u64 = 1_000_000;
 
 /// How long to wait before checking whether a reason to pause went away
 const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
-
-/// The setting in which SQL tells us why it could not take a lock
-const LOCK_FAILURE_SETTING: &str = "graph_node.compress_blocks_lock_failure";
 
 pub struct CompressBlocksRequest {
     /// How to store the blocks. With `None`, compressed blocks are
@@ -106,16 +101,8 @@ pub enum CompressBlocksStatus {
 pub enum CompressBlocksPause {
     /// Replicas lag behind by this much
     ReplicaLag(Duration),
-    /// We could not lock the table, and have tried this many times
-    Locked {
-        table: String,
-        why: String,
-        attempts: usize,
-    },
     /// Our VACUUM gave way to these sessions that waited for a lock
     VacuumGaveWay { table: String, waiters: Vec<String> },
-    /// A VACUUM that prevents transaction ID wraparound runs on the table
-    Wraparound { table: String, pids: Vec<i64> },
     /// We could not add the column for compressed blocks yet
     NoColumn { table: String },
     /// The table grew by more than we allow, which happens when VACUUM can
@@ -135,15 +122,6 @@ impl fmt::Display for CompressBlocksPause {
                 f,
                 "replicas are lagging by {}s; waiting for them to catch up",
                 lag.as_secs()
-            ),
-            CompressBlocksPause::Locked {
-                table,
-                why,
-                attempts,
-            } => write!(
-                f,
-                "could not lock {table} ({why}) after {attempts} attempts; trying again in {}s",
-                LOCK_RETRY_INTERVAL.as_secs()
             ),
             CompressBlocksPause::VacuumGaveWay { table, waiters } => write!(
                 f,
@@ -167,11 +145,6 @@ impl fmt::Display for CompressBlocksPause {
                 start / MB,
                 size / MB,
                 limit / MB
-            ),
-            CompressBlocksPause::Wraparound { table, pids } => write!(
-                f,
-                "a VACUUM that prevents transaction ID wraparound runs on {table} (pid {pids:?}); \
-                 waiting for it to finish"
             ),
         }
     }
@@ -209,37 +182,6 @@ pub trait CompressBlocksReporter: Send {
     /// that point; returning an error stops the run
     async fn reached(&mut self, _step: CompressBlocksStep) -> Result<(), StoreError> {
         Ok(())
-    }
-}
-
-/// Why we could not take a lock
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LockFailure {
-    Timeout,
-    Deadlock,
-}
-
-impl LockFailure {
-    /// Classify an error by its SQLSTATE. The database driver only tells us
-    /// the error message, which depends on the language of the server, and
-    /// SQL therefore classifies errors for us
-    fn from_sqlstate(sqlstate: &str) -> Option<Self> {
-        match sqlstate {
-            // lock_not_available
-            "55P03" => Some(LockFailure::Timeout),
-            // deadlock_detected
-            "40P01" => Some(LockFailure::Deadlock),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for LockFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LockFailure::Timeout => write!(f, "it stayed locked for {}s", LOCK_TIMEOUT.as_secs()),
-            LockFailure::Deadlock => write!(f, "there was a deadlock"),
-        }
     }
 }
 
@@ -383,37 +325,6 @@ async fn number(conn: &mut AsyncPgConnection, query: String) -> Result<Option<i6
     Ok(sql_query(query).get_result::<Number>(conn).await?.number)
 }
 
-/// Run `stmt`, which takes a lock, and give up if that takes longer than
-/// `LOCK_TIMEOUT`. Return why we could not take the lock. Must run in a
-/// transaction, which keeps the lock and the timeout
-async fn try_lock(
-    conn: &mut AsyncPgConnection,
-    stmt: &str,
-) -> Result<Option<LockFailure>, StoreError> {
-    conn.batch_execute(&format!(
-        "set local lock_timeout = {timeout};
-         do $$
-         begin
-           {stmt};
-         exception when lock_not_available or deadlock_detected then
-           perform set_config('{LOCK_FAILURE_SETTING}', sqlstate, true);
-         end $$",
-        timeout = LOCK_TIMEOUT.as_millis()
-    ))
-    .await?;
-    let sqlstate = text(
-        conn,
-        format!("select coalesce(current_setting('{LOCK_FAILURE_SETTING}', true), '') as res"),
-    )
-    .await?;
-    if sqlstate.is_empty() {
-        return Ok(None);
-    }
-    LockFailure::from_sqlstate(&sqlstate)
-        .map(Some)
-        .ok_or_else(|| anyhow!("unexpected SQLSTATE {sqlstate} while taking a lock").into())
-}
-
 /// How much to do at once, and how long to pause after that
 struct Pace {
     batch_size: AdaptiveBatchSize,
@@ -454,13 +365,6 @@ impl Pace {
 enum Batch<'a> {
     Numbers { first: i64, last: i64 },
     Hashes(&'a [Vec<u8>]),
-}
-
-/// What happened when we tried to write a batch
-enum Written {
-    /// We could not lock the table, and wrote nothing
-    Locked(LockFailure),
-    Done(Done),
 }
 
 /// What we wrote for a batch
@@ -542,28 +446,45 @@ impl BlocksCompressor {
         .await
     }
 
-    /// Make sure that nobody else compresses these blocks
+    /// Make sure that nobody else compresses these blocks, and that none of
+    /// our statements waits long for a lock on the table, since queries that
+    /// need a conflicting lock would queue behind it
     async fn lock(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
-        if advisory_lock::try_lock_compressing(conn, self.lock_id()?).await? {
-            Ok(())
-        } else {
-            Err(anyhow!("another process is compressing {}", self.blocks).into())
+        if !advisory_lock::try_lock_compressing(conn, self.lock_id()?).await? {
+            return Err(anyhow!("another process is compressing {}", self.blocks).into());
+        }
+        let timeout = format!("set lock_timeout = {}", LOCK_TIMEOUT.as_millis());
+        match conn.batch_execute(&timeout).await {
+            Ok(()) => Ok(()),
+            Err(e) => self.unlock(conn, Err(e.into())).await,
         }
     }
 
-    /// Release the lock from `lock` and return `res`
+    /// Undo `lock` and return `res`
     async fn unlock<R>(
         &self,
         conn: &mut AsyncPgConnection,
         res: Result<R, StoreError>,
     ) -> Result<R, StoreError> {
+        let reset = conn
+            .batch_execute("reset lock_timeout")
+            .await
+            .map_err(StoreError::from);
         let unlocked = advisory_lock::unlock_compressing(conn, self.lock_id()?).await;
-        match (res, unlocked) {
-            (Ok(res), Ok(())) => Ok(res),
-            (Ok(_), Err(e)) | (Err(e), Ok(())) => Err(e),
-            (Err(e), Err(unlock)) => {
-                Err(anyhow!("{e:#}; releasing the lock failed, too: {unlock:#}").into())
-            }
+        let mut failures = Vec::new();
+        for (what, e) in [
+            ("resetting the lock timeout", reset),
+            ("releasing the lock", unlocked),
+        ]
+        .into_iter()
+        .filter_map(|(what, r)| r.err().map(|e| (what, e)))
+        {
+            failures.push(format!("{what} failed: {e:#}"));
+        }
+        match (res, failures.is_empty()) {
+            (res, true) => res,
+            (Ok(_), false) => Err(anyhow!("{}", failures.join("; ")).into()),
+            (Err(e), false) => Err(anyhow!("{e:#}; {}", failures.join("; ")).into()),
         }
     }
 
@@ -746,7 +667,6 @@ impl BlocksCompressor {
         truncate: bool,
     ) -> Result<(), StoreError> {
         loop {
-            self.wait_for_wraparound_vacuum(conn, reporter).await?;
             reporter.reached(CompressBlocksStep::Vacuum).await?;
 
             let start = Instant::now();
@@ -909,53 +829,6 @@ impl BlocksCompressor {
         Ok(())
     }
 
-    /// An anti-wraparound autovacuum does not give way to us, and a VACUUM
-    /// we start would just wait for it. Without the privileges to see what
-    /// autovacuum does, assume it prevents wraparound if the table is due
-    async fn wait_for_wraparound_vacuum(
-        &self,
-        conn: &mut AsyncPgConnection,
-        reporter: &mut dyn CompressBlocksReporter,
-    ) -> Result<(), StoreError> {
-        loop {
-            let pids: Vec<i64> = sql_query(format!(
-                "with rels as (select oid from pg_class where oid = '{blocks}'::regclass
-                               union all
-                               select reltoastrelid from pg_class where oid = '{blocks}'::regclass),
-                      due as (select bool_or(age(c.relfrozenxid)
-                                               > current_setting('autovacuum_freeze_max_age')::int8
-                                             or mxid_age(c.relminmxid)
-                                               > current_setting('autovacuum_multixact_freeze_max_age')::int8)
-                                       as due
-                                from pg_class c where c.oid in (select oid from rels))
-                 select l.pid::int8 as number
-                   from pg_locks l left join pg_stat_activity a on a.pid = l.pid, due
-                  where l.locktype = 'relation' and l.granted
-                    and l.mode = 'ShareUpdateExclusiveLock'
-                    and l.relation in (select oid from rels) and l.pid <> pg_backend_pid()
-                    and case when a.backend_type is null then coalesce(due.due, false)
-                             else a.backend_type = 'autovacuum worker'
-                                  and a.query like '%(to prevent wraparound)%' end",
-                blocks = self.blocks
-            ))
-            .load::<Number>(conn)
-            .await?
-            .into_iter()
-            .filter_map(|n| n.number)
-            .collect();
-            if pids.is_empty() {
-                return Ok(());
-            }
-            reporter.paused(&CompressBlocksPause::Wraparound {
-                table: self.blocks.clone(),
-                pids,
-            })?;
-            tokio::time::sleep(PAUSE_INTERVAL).await;
-        }
-    }
-
-    /// Add the column for compressed blocks, and try that several times if
-    /// the table is locked
     /// Add the column for compressed blocks the way nodes do, and wait while
     /// that is not possible
     async fn add_zstd_column(
@@ -970,30 +843,6 @@ impl BlocksCompressor {
             tokio::time::sleep(PAUSE_INTERVAL).await;
         }
         reporter.message(&format!("{} has the column {ZSTD}", self.blocks));
-        Ok(())
-    }
-
-    /// Tell the reporter that we could not lock the table, and wait or fail if
-    /// we tried too often
-    async fn locked(
-        &self,
-        reporter: &mut dyn CompressBlocksReporter,
-        failure: LockFailure,
-        attempts: usize,
-    ) -> Result<(), StoreError> {
-        if attempts >= MAX_LOCK_ATTEMPTS {
-            return Err(anyhow!(
-                "could not lock {} ({failure}); giving up after {attempts} attempts",
-                self.blocks
-            )
-            .into());
-        }
-        reporter.paused(&CompressBlocksPause::Locked {
-            table: self.blocks.clone(),
-            why: failure.to_string(),
-            attempts,
-        })?;
-        tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
         Ok(())
     }
 
@@ -1187,7 +1036,7 @@ impl BlocksCompressor {
     }
 
     /// Rewrite the blocks in `batch` with `compression` and update the progress
-    /// of the run. If the table is locked, wait and read the blocks again
+    /// of the run
     async fn rewrite(
         &self,
         conn: &mut AsyncPgConnection,
@@ -1196,55 +1045,44 @@ impl BlocksCompressor {
         batch: &Batch<'_>,
         state: &mut State,
     ) -> Result<Done, StoreError> {
-        let mut attempts = 0;
-        loop {
-            let start = Instant::now();
-            let wal_start = self.wal_lsn(conn).await?;
+        let start = Instant::now();
+        let wal_start = self.wal_lsn(conn).await?;
 
-            let rows = self.read(conn, batch, compression).await?;
-            if let Batch::Numbers { first, last } = batch {
-                reporter
-                    .reached(CompressBlocksStep::Read {
-                        first: *first,
-                        last: *last,
-                    })
-                    .await?;
-            }
-            // Blocks we try again leave the list of blocks to try again unless
-            // they need to be tried once more
-            let tried: HashSet<Vec<u8>> = match batch {
-                Batch::Numbers { .. } => rows.iter().map(|row| row.hash.clone()).collect(),
-                Batch::Hashes(hashes) => hashes.iter().cloned().collect(),
-            };
-            let rewrites = Self::plan(rows, compression, reporter).await?;
-            let next_block = match batch {
-                Batch::Numbers { last, .. } => Some(last + 1),
-                Batch::Hashes(_) => None,
-            };
-
-            match self
-                .write(conn, rewrites, next_block, &state.retry, &tried)
-                .await?
-            {
-                Written::Locked(failure) => {
-                    attempts += 1;
-                    self.locked(reporter, failure, attempts).await?;
-                }
-                Written::Done(mut done) => {
-                    done.elapsed = start.elapsed();
-                    done.wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
-                    state.retry = std::mem::take(&mut done.retry);
-                    let progress = &mut state.progress;
-                    progress.retry = state.retry.len();
-                    progress.blocks += done.blocks;
-                    progress.old_bytes += done.old_bytes;
-                    progress.new_bytes += done.new_bytes;
-                    progress.wal_bytes += done.wal_bytes;
-                    state.since_vacuum += done.old_bytes;
-                    return Ok(done);
-                }
-            }
+        let rows = self.read(conn, batch, compression).await?;
+        if let Batch::Numbers { first, last } = batch {
+            reporter
+                .reached(CompressBlocksStep::Read {
+                    first: *first,
+                    last: *last,
+                })
+                .await?;
         }
+        // Blocks we try again leave the list of blocks to try again unless
+        // they need to be tried once more
+        let tried: HashSet<Vec<u8>> = match batch {
+            Batch::Numbers { .. } => rows.iter().map(|row| row.hash.clone()).collect(),
+            Batch::Hashes(hashes) => hashes.iter().cloned().collect(),
+        };
+        let rewrites = Self::plan(rows, compression, reporter).await?;
+        let next_block = match batch {
+            Batch::Numbers { last, .. } => Some(last + 1),
+            Batch::Hashes(_) => None,
+        };
+
+        let mut done = self
+            .write(conn, rewrites, next_block, &state.retry, &tried)
+            .await?;
+        done.elapsed = start.elapsed();
+        done.wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
+        state.retry = std::mem::take(&mut done.retry);
+        let progress = &mut state.progress;
+        progress.retry = state.retry.len();
+        progress.blocks += done.blocks;
+        progress.old_bytes += done.old_bytes;
+        progress.new_bytes += done.new_bytes;
+        progress.wal_bytes += done.wal_bytes;
+        state.since_vacuum += done.old_bytes;
+        Ok(done)
     }
 
     /// Work out how to rewrite `rows`. Compressing blocks can take a while,
@@ -1285,7 +1123,7 @@ impl BlocksCompressor {
         next_block: Option<i64>,
         retry: &[Vec<u8>],
         tried: &HashSet<Vec<u8>>,
-    ) -> Result<Written, StoreError> {
+    ) -> Result<Done, StoreError> {
         #[derive(QueryableByName)]
         struct Updated {
             #[diesel(sql_type = Bytea)]
@@ -1295,11 +1133,6 @@ impl BlocksCompressor {
         }
 
         conn.transaction::<_, StoreError, _>(async |conn| {
-            let lock = format!("lock table {} in row exclusive mode", self.blocks);
-            if let Some(failure) = try_lock(conn, &lock).await? {
-                return Ok(Written::Locked(failure));
-            }
-
             let hashes: Vec<&[u8]> = rewrites.iter().map(|r| r.hash.as_slice()).collect();
             let locked: HashSet<Vec<u8>> = if hashes.is_empty() {
                 HashSet::new()
@@ -1392,7 +1225,7 @@ impl BlocksCompressor {
             .bind::<Array<Bytea>, _>(&done.retry)
             .execute(conn)
             .await?;
-            Ok(Written::Done(done))
+            Ok(done)
         })
         .await
     }
@@ -1536,22 +1369,6 @@ mod tests {
         row(placeholder, None)
             .rewrite(BlockCompression::None)
             .unwrap_err();
-    }
-
-    #[test]
-    fn classify_lock_failures_by_sqlstate() {
-        assert_eq!(
-            Some(LockFailure::Timeout),
-            LockFailure::from_sqlstate("55P03")
-        );
-        assert_eq!(
-            Some(LockFailure::Deadlock),
-            LockFailure::from_sqlstate("40P01")
-        );
-        // query_canceled, serialization_failure, and nothing at all
-        for sqlstate in ["57014", "40001", ""] {
-            assert_eq!(None, LockFailure::from_sqlstate(sqlstate), "{sqlstate}");
-        }
     }
 
     #[test]

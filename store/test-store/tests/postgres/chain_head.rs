@@ -1778,6 +1778,66 @@ fn compress_blocks_adds_column() {
 }
 
 #[test]
+fn give_up_rather_than_queue_for_the_table() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // One session reads the table, and another waits for an exclusive
+        // lock on it; whatever touches the table next has to queue behind
+        // that and holds up everybody after it
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(&format!("begin; select count(*) from {nsp}.blocks"))
+            .await
+            .unwrap();
+        let waiter = tokio::spawn({
+            let (store, nsp) = (store.cheap_clone(), nsp.clone());
+            async move {
+                let mut conn = store.get_conn_for_test().await.unwrap();
+                conn.batch_execute(&format!(
+                    "begin; lock table {nsp}.blocks in access exclusive mode; rollback"
+                ))
+                .await
+            }
+        });
+        let waiting = format!(
+            "select pid::text as name from pg_locks
+              where relation = '{nsp}.blocks'::regclass and not granted"
+        );
+        while names(&store, waiting.clone()).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(15),
+            store.compress_blocks(
+                &compress_request(BlockCompression::Zstd(1)),
+                &mut TestReporter::default(),
+            ),
+        )
+        .await;
+        let waited = start.elapsed();
+        holder.batch_execute("rollback").await.unwrap();
+        waiter.await.unwrap().unwrap();
+
+        let err = res
+            .expect("the run queued behind the exclusive lock")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lock timeout"), "{err}");
+        assert!(waited < Duration::from_secs(5), "gave up after {waited:?}");
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
 fn receipts_of_compressed_block() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {

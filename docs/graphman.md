@@ -409,7 +409,9 @@ the table do not get smaller, but the space inside them is reused for new blocks
 To limit the load on the database, the command limits how much WAL the server writes per second while it works,
 and pauses while replicas fall behind. That limit counts all WAL the server writes, not only the command's own.
 The `VACUUM` it runs stops when another session waits more than a second for a lock on the table, and tries
-again once nobody waits. Writing a batch never waits for a block that a node has locked.
+again once nobody waits. Writing a batch never waits for a block that a node has locked, and the command stops
+with an error rather than wait more than 2 seconds for a lock on the table, since everybody who needs a
+conflicting lock would have to wait behind it; running it again continues where it stopped.
 
 ### COSTS
 
