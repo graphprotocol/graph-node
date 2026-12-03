@@ -236,6 +236,8 @@ pub enum CompressBlocksStep {
     VacuumRunning,
     /// The user pressed Ctrl-C, and we are about to clean up
     Stopping,
+    /// Shrinking read this many blocks to move but did not write them yet
+    Moving { blocks: usize },
 }
 
 #[async_trait]
@@ -2287,6 +2289,11 @@ impl BlocksCompressor {
                     first: *first,
                     last: *last,
                 })
+                .await?;
+        }
+        if let Pass::Shrink(_) = pass {
+            reporter
+                .reached(CompressBlocksStep::Moving { blocks: rows.len() })
                 .await?;
         }
         // Blocks we try again leave the list of blocks to try again unless

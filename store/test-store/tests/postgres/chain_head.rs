@@ -2862,6 +2862,179 @@ fn shrink_keeps_its_map_in_a_temporary_table() {
     })
 }
 
+/// Make room at the start of the TOAST table by deleting the first of the
+/// blocks we add, so that shrinking has blocks at its end to move
+async fn make_room(store: &DieselChainStore, nsp: &str) {
+    add_blocks(store, nsp, 100, 400, 64_000).await;
+    execute(
+        store,
+        format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+    )
+    .await;
+    execute(store, format!("vacuum {nsp}.blocks")).await;
+}
+
+async fn all_hashes(store: &DieselChainStore, nsp: &str) -> Vec<BlockHash> {
+    names(
+        store,
+        format!("select encode(hash, 'hex') as name from {nsp}.blocks order by number"),
+    )
+    .await
+    .iter()
+    .map(|hash| hash.parse().unwrap())
+    .collect()
+}
+
+async fn shrinks(store: &DieselChainStore) -> bool {
+    let version = names(
+        store,
+        "select current_setting('server_version_num') as name".to_string(),
+    )
+    .await;
+    version[0].parse::<i32>().unwrap() >= 170000
+}
+
+#[test]
+fn shrink_as_an_owner_who_is_not_a_superuser() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        make_room(&store, &nsp).await;
+        let hashes = all_hashes(&store, &nsp).await;
+        let read = read_blocks(&store, hashes.clone()).await;
+
+        // A user who owns the blocks table and may read TOAST tables, but
+        // is no superuser
+        let role = "compress_blocks_owner";
+        let owner = names(
+            &store,
+            format!(
+                "select tableowner::text as name from pg_tables
+                  where schemaname = '{nsp}' and tablename = 'blocks'"
+            ),
+        )
+        .await
+        .remove(0);
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role} nosuperuser")).await;
+        for stmt in [
+            format!("grant usage on schema {nsp} to {role}"),
+            format!("grant usage on schema pg_toast to {role}"),
+            format!("alter table {nsp}.blocks owner to {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let res = store
+            .shrink_blocks_as_for_tests(role, &req, &mut TestReporter::default())
+            .await;
+        for stmt in [
+            format!("alter table {nsp}.blocks owner to {owner}"),
+            format!("revoke usage on schema pg_toast from {role}"),
+            format!("revoke usage on schema {nsp} from {role}"),
+            format!("drop role {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        let report = res.unwrap();
+        assert!(report.rounds > 0 && report.blocks > 0, "{report:?}");
+        assert_eq!(read, read_blocks(&store, hashes).await);
+    })
+}
+
+#[test]
+fn shrink_while_a_node_writes_blocks() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        make_room(&store, &nsp).await;
+
+        // After shrinking read the first blocks it moves, a node changes
+        // every block at the end of the table and adds new ones
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reporter = TestReporter::with_hook({
+            let (store, nsp, changed) = (store.cheap_clone(), nsp.clone(), changed.clone());
+            move |step| {
+                let (store, nsp, changed) = (store.cheap_clone(), nsp.clone(), changed.clone());
+                async move {
+                    if matches!(step, CompressBlocksStep::Moving { blocks } if blocks > 0)
+                        && !changed.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        execute(
+                            &store,
+                            format!(
+                                "update {nsp}.blocks
+                                    set data = jsonb_set(data, '{{block,extraData}}',
+                                                         '\"0xc0ffee\"')
+                                  where number >= 300"
+                            ),
+                        )
+                        .await;
+                        add_blocks(&store, &nsp, 600, 20, 64_000).await;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let report = store
+            .shrink_blocks(&shrink_request(), &mut reporter)
+            .await
+            .unwrap();
+
+        // Every block reads as the node last wrote it
+        let rows = names(
+            &store,
+            format!(
+                "select number::text || ' ' || encode(hash, 'hex') as name
+                   from {nsp}.blocks order by number"
+            ),
+        )
+        .await;
+        let mut blocks = Vec::new();
+        for row in &rows {
+            let (number, hash) = row.split_once(' ').unwrap();
+            let block = read_blocks(&store, vec![hash.parse().unwrap()]).await;
+            assert_eq!(1, block.len(), "block {number}");
+            blocks.push((number.parse::<i64>().unwrap(), block[0].clone()));
+        }
+        let compressed = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where coalesce((data->>'__zstd')::bool, false)"
+            ),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.blocks > 0, "{report:?}");
+        assert!(!compressed.is_empty());
+        assert_eq!(223, blocks.len());
+        for (number, block) in blocks {
+            let changed = (300..600).contains(&number);
+            assert_eq!(changed, block.contains("c0ffee"), "block {number}");
+        }
+    })
+}
+
 #[test]
 fn receipts_of_compressed_block() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
