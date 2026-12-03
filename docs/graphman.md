@@ -435,9 +435,11 @@ Postgres supports `client_connection_check_interval`.
   rewritten blocks in a test with 20 GB of blocks. Replicas, WAL archives and backups that keep WAL get all of it.
 - At the default `--max-rate` of 20 MB/s that means about 22 hours per TB of blocks, again measured on test
   data: the time is roughly the old size of the blocks times 1.6, divided by `--max-rate`.
-- The disk needs room for the table to grow by up to twice `--vacuum-every` (plus, when uncompressing, the
-  difference between the uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL
-  written until the next checkpoint and for any WAL that replication slots or archiving hold back.
+- The disk needs room for the table to grow by up to twice `--vacuum-every`, which by default is the larger of
+  1 GiB and the size of the index of the `blocks` table's TOAST table, or half again as much for blocks of a few
+  KB, whose TOAST chunks leave some space unused (plus, when uncompressing, the difference between the
+  uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL written until the next
+  checkpoint and for any WAL that replication slots or archiving hold back.
 - Filesystem snapshots and incremental backups keep the old blocks, so the space on their disks is only freed
   once they expire.
 
