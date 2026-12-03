@@ -399,6 +399,9 @@ struct State {
     vacuum_every: u64,
     /// How many bytes of blocks we rewrote since the last VACUUM
     since_vacuum: u64,
+    /// The most bytes of blocks we rewrote between two runs of VACUUM, which
+    /// can be more than `vacuum_every` since we only check after each batch
+    most_between_vacuums: u64,
     /// The size of the table when we started
     start_size: u64,
 }
@@ -738,6 +741,7 @@ impl BlocksCompressor {
             let wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
             state.progress.wal_bytes += wal_bytes;
             if waiters.is_empty() {
+                state.most_between_vacuums = state.most_between_vacuums.max(state.since_vacuum);
                 state.since_vacuum = 0;
                 reporter.message(&format!(
                     "ran VACUUM on {} in {}s",
@@ -980,6 +984,7 @@ impl BlocksCompressor {
             retry: row.retry,
             vacuum_every: MIN_VACUUM_EVERY,
             since_vacuum: 0,
+            most_between_vacuums: 0,
             start_size: 0,
         }))
     }
@@ -1016,17 +1021,32 @@ impl BlocksCompressor {
         Ok(size.unwrap_or(0) as u64)
     }
 
-    /// The table should grow by no more than what we rewrite between two
-    /// runs of VACUUM. If it grows by much more, VACUUM is not doing its job
+    /// The table should grow by no more than the bytes our new values add
+    /// over the old ones, which is nothing when we compress, plus twice what
+    /// we rewrite between two runs of VACUUM. If it grows by much more,
+    /// VACUUM is not doing its job
+    fn growth_limit(state: &State) -> u64 {
+        let added = state
+            .progress
+            .new_bytes
+            .saturating_sub(state.progress.old_bytes);
+        let between_vacuums = state
+            .vacuum_every
+            .max(state.most_between_vacuums)
+            .max(state.since_vacuum);
+        state
+            .start_size
+            .saturating_add(added)
+            .saturating_add(between_vacuums.saturating_mul(2))
+    }
+
     async fn wait_for_growth(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
         state: &State,
     ) -> Result<(), StoreError> {
-        let limit = state
-            .start_size
-            .saturating_add(state.vacuum_every.saturating_mul(2));
+        let limit = Self::growth_limit(state);
         loop {
             let size = self.total_size(conn).await?;
             if size <= limit {
@@ -1241,15 +1261,30 @@ impl BlocksCompressor {
                         set data = coalesce(v.data, b.data), {ZSTD} = v.data_zstd
                        from unnest($1, $2, $3, $4) as v(hash, xmin, data, data_zstd)
                       where b.hash = v.hash and b.xmin = v.xmin::xid
-                     returning b.hash,
-                               (pg_column_size(b.data)
-                                + coalesce(pg_column_size(b.{ZSTD}), 0))::int8 as size",
+                     returning b.hash",
                     blocks = self.blocks
                 ))
                 .bind::<Array<Bytea>, _>(&hashes)
                 .bind::<Array<Text>, _>(&xmins)
                 .bind::<Array<Nullable<Jsonb>>, _>(&datas)
                 .bind::<Array<Nullable<Bytea>>, _>(&data_zstds)
+                .load::<Hash>(conn)
+                .await?
+            };
+            // `returning` shows the new values before Postgres compresses
+            // them or moves them out of line, so read their size afterwards
+            let updated: Vec<Vec<u8>> = updated.into_iter().map(|h| h.hash).collect();
+            let updated = if updated.is_empty() {
+                Vec::new()
+            } else {
+                sql_query(format!(
+                    "select hash,
+                            (pg_column_size(data)
+                             + coalesce(pg_column_size({ZSTD}), 0))::int8 as size
+                       from {} where hash = any($1)",
+                    self.blocks
+                ))
+                .bind::<Array<Bytea>, _>(&updated)
                 .load::<Updated>(conn)
                 .await?
             };

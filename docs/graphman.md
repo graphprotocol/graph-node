@@ -407,8 +407,9 @@ the command then ends with an error that says how many there are, and running it
 
 Rewriting blocks frees the space that the old blocks took up inside the table, and the command runs `VACUUM` every
 so often so that later writes reuse that space. The table therefore grows by at most about twice the amount of
-blocks rewritten between two runs of `VACUUM`; if it grows by more, the command pauses and says so. The files of
-the table do not get smaller, but the space inside them is reused for new blocks.
+blocks rewritten between two runs of `VACUUM`, plus whatever the new blocks take up beyond the old ones, which is
+nothing when compressing and can be a lot when uncompressing; if it grows by more, the command pauses and says
+so. The files of the table do not get smaller, but the space inside them is reused for new blocks.
 
 To limit the load on the database, the command limits how much WAL the server writes per second while it works,
 and pauses while replicas fall behind. That limit counts all WAL the server writes, not only the command's own.
@@ -423,7 +424,8 @@ conflicting lock would have to wait behind it; running it again continues where 
   rewritten blocks in a test with 20 GB of blocks. Replicas, WAL archives and backups that keep WAL get all of it.
 - At the default `--max-rate` of 20 MB/s that means about 22 hours per TB of blocks, again measured on test
   data: the time is roughly the old size of the blocks times 1.6, divided by `--max-rate`.
-- The disk needs room for the table to grow by up to twice `--vacuum-every`, and `pg_wal` room for the WAL
+- The disk needs room for the table to grow by up to twice `--vacuum-every` (plus, when uncompressing, the
+  difference between the uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL
   written until the next checkpoint and for any WAL that replication slots or archiving hold back.
 - Filesystem snapshots and incremental backups keep the old blocks, so the space on their disks is only freed
   once they expire.

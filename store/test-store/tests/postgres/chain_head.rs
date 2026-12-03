@@ -1881,6 +1881,76 @@ fn compress_blocks_needs_migration() {
 }
 
 #[test]
+fn undo_grows_the_table_without_pausing() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 200, 16_000).await;
+        compress_blocks(&store, BlockCompression::Zstd(1))
+            .await
+            .unwrap();
+        // Leave no free space in the table, so uncompressing the blocks has
+        // to grow it by much more than twice what we rewrite between two
+        // runs of VACUUM
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(64 * 1024),
+            ..compress_request(BlockCompression::None)
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        let raw = raw_block(&store, &nsp, &BLOCK_ONE).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let progress = res.unwrap();
+        assert_eq!(203, progress.blocks);
+        assert!(!raw.is_compressed());
+    })
+}
+
+#[test]
+fn pause_when_the_table_grows_too_much() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        // Enough blocks that what we write is much more than twice a batch
+        add_blocks(&store, &nsp, 100, 1_000, 16_000).await;
+        // Free space that earlier tests left in the table would hide growth
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+
+        // An old snapshot keeps VACUUM from removing the blocks we rewrite,
+        // and the table grows by everything we write
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute("begin isolation level repeatable read; select 1")
+            .await
+            .unwrap();
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(64 * 1024),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        holder.batch_execute("commit").await.unwrap();
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("grew from"), "{err}");
+    })
+}
+
+#[test]
 fn receipts_of_compressed_block() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {
