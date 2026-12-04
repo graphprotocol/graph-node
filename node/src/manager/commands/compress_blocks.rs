@@ -79,6 +79,7 @@ pub async fn run(
         compression,
         max_wal_rate: max_rate * MB,
         vacuum_every: vacuum_every.map(|gb| gb * GB),
+        jobs: 1,
     };
     let progress = chain_store
         .compress_blocks(&req, &mut Reporter::new())
