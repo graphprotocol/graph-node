@@ -28,8 +28,9 @@ use graph_node::{
     MetricsContext, manager::deployment::DeploymentSearch, store_builder::StoreBuilder,
 };
 use graph_store_postgres::{
-    BlockCompression, BlockStore, ChainStore, ConnectionPool, NotificationSender, PRIMARY_SHARD,
-    PoolCoordinator, Shard, Store, SubgraphStore, SubscriptionManager,
+    BlockCompression, BlockStore, ChainStore, CompressBlocksRequest, ConnectionPool,
+    NotificationSender, PRIMARY_SHARD, PoolCoordinator, Shard, Store, SubgraphStore,
+    SubscriptionManager,
 };
 use itertools::Itertools;
 use lazy_static::lazy_static;
@@ -374,6 +375,18 @@ impl Command {
     fn use_configured_pool_size(&self) -> bool {
         matches!(self, Command::Config(_))
     }
+
+    /// How many connections to a shard the command uses at once, if that is
+    /// more than one
+    fn connections_needed(&self) -> Option<u32> {
+        match self {
+            Command::Chain(ChainCommand::CompressBlocks {
+                method: CompressBlocksCommand::Run { jobs, .. },
+                ..
+            }) => Some(CompressBlocksRequest::connections_for(*jobs as usize) as u32),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -626,6 +639,10 @@ pub enum CompressBlocksCommand {
         /// size of the index of the TOAST table, but at least 1 GiB
         #[clap(long, value_parser = clap::value_parser!(u64).range(1..))]
         vacuum_every: Option<u64>,
+        /// How many batches to write at once, each on a connection of its own;
+        /// --pool-size is raised to make room for them
+        #[clap(long, default_value = "4", value_parser = clap::value_parser!(u64).range(1..=1000))]
+        jobs: u64,
     },
     /// Show how far the last run got
     Status,
@@ -1187,11 +1204,19 @@ async fn main() -> anyhow::Result<()> {
 
     let mut config = Cfg::load(&logger, &opt.clone().into()).context("Configuration error")?;
     if opt.pool_size > 0 && !opt.cmd.use_configured_pool_size() {
-        // Override pool size from configuration
+        // Override pool size from configuration, with room for every
+        // connection the command uses at once
+        let pool_size = match opt.cmd.connections_needed() {
+            Some(needed) if needed > opt.pool_size => {
+                println!("raising --pool-size to {needed}, which this command needs");
+                needed
+            }
+            _ => opt.pool_size,
+        };
         for shard in config.stores.values_mut() {
-            shard.pool_size = PoolSize::Fixed(opt.pool_size);
+            shard.pool_size = PoolSize::Fixed(pool_size);
             for replica in shard.replicas.values_mut() {
-                replica.pool_size = PoolSize::Fixed(opt.pool_size);
+                replica.pool_size = PoolSize::Fixed(pool_size);
             }
         }
     }
@@ -1581,7 +1606,8 @@ async fn main() -> anyhow::Result<()> {
                             compression,
                             max_rate,
                             vacuum_every,
-                        } => run(chain_store, compression, max_rate, vacuum_every).await,
+                            jobs,
+                        } => run(chain_store, compression, max_rate, vacuum_every, jobs).await,
                         Status => status(chain_store).await,
                     }
                 }

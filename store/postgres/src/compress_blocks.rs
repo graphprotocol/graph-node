@@ -86,6 +86,14 @@ pub struct CompressBlocksRequest {
     pub jobs: usize,
 }
 
+impl CompressBlocksRequest {
+    /// How many connections a run with `jobs` workers uses at once: 1 for
+    /// each worker, 1 of its own and 1 for VACUUM
+    pub fn connections_for(jobs: usize) -> usize {
+        jobs.max(1) + 2
+    }
+}
+
 /// How far compressing blocks has gotten
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompressBlocksProgress {
@@ -1435,11 +1443,10 @@ impl BlocksCompressor {
         Ok(())
     }
 
-    /// Make sure the pool has a connection for the run, 1 for each worker and
-    /// 1 for VACUUM. With fewer, getting one fails partway through the run once
-    /// the pool's timeout passes
+    /// Make sure the pool has every connection the run needs, since it waits
+    /// for them without end
     fn check_pool(&self, jobs: usize) -> Result<(), StoreError> {
-        let needed = jobs.max(1) + 2;
+        let needed = CompressBlocksRequest::connections_for(jobs);
         let size = self.pool.max_size()?;
         if size >= needed {
             return Ok(());
