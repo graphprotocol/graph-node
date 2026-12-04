@@ -768,7 +768,26 @@ fn compress_request(compression: BlockCompression) -> CompressBlocksRequest {
         max_wal_rate: 1_000_000_000_000,
         vacuum_every: None,
         max_wal_backlog: 1_000_000_000_000,
+        jobs: 1,
     }
+}
+
+/// Store the blocks with `compression` in a new run with `jobs` workers
+async fn compress_with_jobs(
+    store: &DieselChainStore,
+    namespace: &str,
+    jobs: usize,
+    compression: BlockCompression,
+) -> CompressBlocksProgress {
+    reset_compress_blocks(store, namespace).await;
+    let req = CompressBlocksRequest {
+        jobs,
+        ..compress_request(compression)
+    };
+    store
+        .compress_blocks(&req, &mut TestReporter::default())
+        .await
+        .unwrap()
 }
 
 async fn compress_blocks(
@@ -1738,6 +1757,226 @@ fn split_big_blocks_into_small_batches() {
 }
 
 #[test]
+fn several_jobs_store_blocks_like_one() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 2_000, 1_000).await;
+        let stored = format!(
+            "select encode(hash, 'hex') || ' ' || md5(data::text) || ' '
+                    || coalesce(md5(data_zstd), '-') as name
+               from {nsp}.blocks order by hash"
+        );
+        let original = names(&store, stored.clone()).await;
+
+        let four = compress_with_jobs(&store, &nsp, 4, BlockCompression::Zstd(1)).await;
+        let with_four = names(&store, stored.clone()).await;
+        let undone = compress_with_jobs(&store, &nsp, 4, BlockCompression::None).await;
+        let uncompressed = names(&store, stored.clone()).await;
+        let one = compress_with_jobs(&store, &nsp, 1, BlockCompression::Zstd(1)).await;
+        let with_one = names(&store, stored).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert_eq!(
+            (2_003, 2_003, 2_003),
+            (four.blocks, undone.blocks, one.blocks)
+        );
+        assert_ne!(original, with_four);
+        assert_eq!(with_one, with_four);
+        assert_eq!(original, uncompressed);
+    })
+}
+
+#[test]
+fn batches_are_written_at_the_same_time() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 100, 0).await;
+
+        // Writing a batch waits until another batch is being written, too
+        execute(&store, format!("create sequence {nsp}.arrivals")).await;
+        execute(
+            &store,
+            format!(
+                "create function {nsp}.meet() returns trigger language plpgsql as $$
+                 declare
+                   deadline timestamptz := clock_timestamp() + interval '20 seconds';
+                 begin
+                   if current_setting('compress_test.arrived', true) is distinct from 'yes' then
+                     perform set_config('compress_test.arrived', 'yes', true);
+                     perform nextval('{nsp}.arrivals');
+                   end if;
+                   while (select case when is_called then last_value else 0 end
+                            from {nsp}.arrivals) < 2 loop
+                     if clock_timestamp() > deadline then
+                       raise exception 'no other batch was written at the same time';
+                     end if;
+                     perform pg_sleep(0.01);
+                   end loop;
+                   return new;
+                 end $$"
+            ),
+        )
+        .await;
+        execute(
+            &store,
+            format!(
+                "create trigger meet before update on {nsp}.blocks
+                   for each row execute function {nsp}.meet()"
+            ),
+        )
+        .await;
+
+        let req = CompressBlocksRequest {
+            jobs: 2,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        execute(&store, format!("drop trigger meet on {nsp}.blocks")).await;
+        execute(&store, format!("drop function {nsp}.meet()")).await;
+        execute(&store, format!("drop sequence {nsp}.arrivals")).await;
+        let compressed = count_compressed(&store, &nsp).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert_eq!(103, res.unwrap().blocks);
+        assert_eq!(103, compressed);
+    })
+}
+
+#[test]
+fn keep_progress_before_a_batch_that_failed() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 400, 1_000).await;
+
+        // Writing block 150 fails once another worker wrote a later batch
+        execute(
+            &store,
+            format!(
+                "create function {nsp}.fail_150() returns trigger language plpgsql as $$
+                 declare
+                   deadline timestamptz := clock_timestamp() + interval '20 seconds';
+                 begin
+                   if new.number = 150 then
+                     while not exists (
+                             select 1 from {nsp}.blocks
+                              where number > 150 and data ? '__zstd'
+                                and xmin::text::int8
+                                    <> pg_current_xact_id()::text::int8 % 4294967296)
+                           and clock_timestamp() < deadline loop
+                       perform pg_sleep(0.01);
+                     end loop;
+                     raise exception 'writing block 150 failed';
+                   end if;
+                   return new;
+                 end $$"
+            ),
+        )
+        .await;
+        execute(
+            &store,
+            format!(
+                "create trigger fail_150 before update on {nsp}.blocks
+                   for each row execute function {nsp}.fail_150()"
+            ),
+        )
+        .await;
+
+        let req = CompressBlocksRequest {
+            jobs: 4,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        let later = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where number > 150 and data ? '__zstd'"
+            ),
+        )
+        .await
+        .len();
+        let status = store.compress_blocks_status().await.unwrap();
+        execute(&store, format!("drop trigger fail_150 on {nsp}.blocks")).await;
+        execute(&store, format!("drop function {nsp}.fail_150()")).await;
+
+        // Running again continues before the batch that failed
+        let rerun = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        let compressed = count_compressed(&store, &nsp).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("writing block 150 failed"), "{err}");
+        assert!(later > 0, "no later batch was written");
+        let CompressBlocksStatus::Unfinished(status) = status else {
+            panic!("the run did not stop: {status:?}");
+        };
+        assert!(status.next_block <= 150, "saved {}", status.next_block);
+        rerun.unwrap();
+        assert_eq!(403, compressed);
+    })
+}
+
+#[test]
+fn refuse_more_jobs_than_the_pool_has_connections_for() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        let req = CompressBlocksRequest {
+            jobs: 1_000,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.compress_blocks(&req, &mut TestReporter::default()),
+        )
+        .await;
+        let status = store.compress_blocks_status().await.unwrap();
+
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("needs 1002 connections"), "{err}");
+        assert!(err.contains("--pool-size"), "{err}");
+        assert_eq!(CompressBlocksStatus::NotStarted, status);
+    })
+}
+
+#[test]
 fn resume_compressing_blocks() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
@@ -2187,6 +2426,96 @@ fn ctrl_c_twice_stops_at_once() {
         let err = res.expect("the run did not end").unwrap_err().to_string();
         assert!(err.contains("Ctrl-C was pressed again"), "{err}");
         assert!(waited < Duration::from_secs(10), "stopped after {waited:?}");
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_every_worker() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 100, 0).await;
+
+        // Writing a batch hangs
+        execute(
+            &store,
+            format!(
+                "create function {nsp}.hang() returns trigger language plpgsql as $$
+                 begin
+                   perform pg_sleep(20);
+                   return new;
+                 end $$"
+            ),
+        )
+        .await;
+        execute(
+            &store,
+            format!(
+                "create trigger hang before update on {nsp}.blocks
+                   for each row execute function {nsp}.hang()"
+            ),
+        )
+        .await;
+        let hanging = "select pid::text as name from pg_stat_activity
+                        where wait_event = 'PgSleep' and query like 'update%'"
+            .to_string();
+
+        // Once the first batch hangs, press Ctrl-C as the second batch is read
+        let mut reads = 0;
+        let mut reporter = TestReporter::with_hook({
+            let (store, hanging) = (store.cheap_clone(), hanging.clone());
+            move |step| {
+                if !matches!(step, CompressBlocksStep::Read { .. }) {
+                    return async { Ok(()) }.boxed();
+                }
+                reads += 1;
+                if reads != 2 {
+                    return async { Ok(()) }.boxed();
+                }
+                let (store, hanging) = (store.cheap_clone(), hanging.clone());
+                async move {
+                    for _ in 0..100 {
+                        if !names(&store, hanging.clone()).await.is_empty() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    press_ctrl_c();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let req = CompressBlocksRequest {
+            jobs: 2,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(40),
+            store.compress_blocks(&req, &mut reporter),
+        )
+        .await;
+        let waited = start.elapsed();
+        let still_hanging = names(&store, hanging).await;
+        execute(&store, format!("drop trigger hang on {nsp}.blocks")).await;
+        execute(&store, format!("drop function {nsp}.hang()")).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.expect("the run did not end").unwrap_err().to_string();
+        assert!(err.contains("interrupted"), "{err}");
+        assert_eq!(Vec::<String>::new(), still_hanging);
+        assert!(waited < Duration::from_secs(15), "stopped after {waited:?}");
     })
 }
 
@@ -3254,6 +3583,69 @@ fn shrink_while_a_node_writes_blocks() {
             let changed = (300..600).contains(&number);
             assert_eq!(changed, block.contains("c0ffee"), "block {number}");
         }
+    })
+}
+
+#[test]
+fn stop_handing_out_batches_once_a_slot_holds_wal() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 400, 1_000).await;
+
+        // A slot that nobody reads appears while the first 2 batches are written
+        let node = store.cheap_clone();
+        let mut created = false;
+        let mut reporter = TestReporter::with_hook(move |step| {
+            let now = !created && matches!(step, CompressBlocksStep::Read { .. });
+            created |= now;
+            let node = node.cheap_clone();
+            async move {
+                if now {
+                    let slot =
+                        "select pg_create_physical_replication_slot('compress_blocks_test', true)";
+                    execute(&node, slot.to_string()).await;
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let req = CompressBlocksRequest {
+            jobs: 2,
+            max_wal_backlog: 1,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store.compress_blocks(&req, &mut reporter).await;
+        let later = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where number >= 200 and data ? '__zstd'"
+            ),
+        )
+        .await
+        .len();
+        execute(
+            &store,
+            "select pg_drop_replication_slot('compress_blocks_test')".to_string(),
+        )
+        .await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("replication slot compress_blocks_test holds"),
+            "{err}"
+        );
+        assert_eq!(0, later, "batches were handed out while the slot held WAL");
     })
 }
 

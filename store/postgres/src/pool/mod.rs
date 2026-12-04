@@ -508,6 +508,11 @@ impl ConnectionPool {
         self.get_ready()?.get_permitted().await
     }
 
+    /// The most connections this pool opens at once
+    pub(crate) fn max_size(&self) -> Result<usize, StoreError> {
+        Ok(self.get_ready()?.pool.status().max_size)
+    }
+
     /// Get a connection from the pool for foreign data wrapper access;
     /// since that pool can be very contended, periodically log that we are
     /// still waiting for a connection
