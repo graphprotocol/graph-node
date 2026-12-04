@@ -378,8 +378,11 @@ impl Pace {
         self.batch_size.size
     }
 
-    /// Adjust the batch size after a batch that took `elapsed`
-    fn adapt(&mut self, elapsed: Duration) {
+    /// Adjust the batch size after a batch of `size` blocks took `elapsed`.
+    /// With several jobs, batches end long after later ones were handed out
+    /// at other sizes, so start from the size this batch had
+    fn adapt(&mut self, size: i64, elapsed: Duration) {
+        self.batch_size.size = size;
         self.batch_size.adapt(elapsed);
         self.batch_size.size = self.batch_size.size.clamp(1, MAX_BATCH_SIZE);
     }
@@ -462,8 +465,9 @@ impl CompressBlocksReporter for WorkerReporter {
 /// still need to save
 #[derive(Default)]
 struct Batches {
-    /// Batches being written, by their first block, with their last
-    running: BTreeMap<i64, i64>,
+    /// Batches being written, by their first block, with their last block and
+    /// the size they were handed out at
+    running: BTreeMap<i64, (i64, i64)>,
     /// Batches written while an earlier one still ran, by their first block
     written: BTreeMap<i64, Done>,
     /// The first block of the first batch that failed
@@ -1629,7 +1633,7 @@ impl BlocksCompressor {
                     .await
                     .map_err(|_| anyhow!("worker {worker} stopped"))?;
                 idle.pop();
-                batches.running.insert(first, last);
+                batches.running.insert(first, (last, size));
                 next = last + 1;
             }
             if idle.len() == jobs.len() {
@@ -1655,10 +1659,14 @@ impl BlocksCompressor {
                 }
                 Event::Done { worker, first, res } => {
                     idle.push(worker);
-                    batches.running.remove(&first);
+                    let Some((_, size)) = batches.running.remove(&first) else {
+                        return Err(
+                            anyhow!("worker {worker} wrote a batch it was not given").into()
+                        );
+                    };
                     match res {
                         Ok(done) => {
-                            pace.adapt(done.elapsed);
+                            pace.adapt(size, done.elapsed);
                             state.wrote(&done);
                             batches.written.insert(first, done);
                         }
@@ -2198,31 +2206,65 @@ mod tests {
         assert_eq!((0, Duration::ZERO), pace.wal(at(100.0), 150 * MB));
         assert_eq!((40 * MB, secs(1.5)), pace.wal(at(100.5), 190 * MB));
 
+        let adapt = |pace: &mut Pace, elapsed| pace.adapt(pace.batch_size(), elapsed);
         assert_eq!(INITIAL_BATCH_SIZE, pace.batch_size());
-        pace.adapt(secs(0.5));
+        adapt(&mut pace, secs(0.5));
         assert_eq!(2 * INITIAL_BATCH_SIZE, pace.batch_size());
-        pace.adapt(secs(1.0));
+        adapt(&mut pace, secs(1.0));
         assert_eq!(2 * INITIAL_BATCH_SIZE, pace.batch_size());
         // Slow batches get smaller, but never empty
-        pace.adapt(secs(4.0));
+        adapt(&mut pace, secs(4.0));
         assert_eq!(INITIAL_BATCH_SIZE / 2, pace.batch_size());
         for _ in 0..10 {
-            pace.adapt(secs(100.0));
+            adapt(&mut pace, secs(100.0));
         }
         assert_eq!(1, pace.batch_size());
         // Fast batches get bigger, but no bigger than the maximum
         for _ in 0..20 {
-            pace.adapt(secs(0.001));
+            adapt(&mut pace, secs(0.001));
         }
         assert_eq!(MAX_BATCH_SIZE, pace.batch_size());
     }
 
     #[test]
+    fn batch_size_settles_with_several_jobs() {
+        // Hand out batches to 4 workers like the run does, where a batch takes
+        // 5ms plus 1ms per block, and finish them in the order they end
+        let ms = |n: i64| Duration::from_millis(n as u64);
+        let mut pace = Pace::new(u64::MAX);
+        let mut now = Duration::ZERO;
+        // When each running batch started, and its size
+        let mut running: Vec<(Duration, i64)> = Vec::new();
+        let mut took = Vec::new();
+        for _ in 0..400 {
+            while running.len() < 4 {
+                running.push((now, pace.batch_size()));
+            }
+            let ends = |(start, size): &(Duration, i64)| *start + ms(5 + size);
+            let first = (0..running.len())
+                .min_by_key(|i| ends(&running[*i]))
+                .unwrap();
+            let (start, size) = running.remove(first);
+            now = start + ms(5 + size);
+            pace.adapt(size, now - start);
+            took.push(now - start);
+        }
+        // Once settled, every batch takes about the 1s we aim for
+        for elapsed in &took[200..] {
+            assert!(
+                (ms(800)..=ms(1250)).contains(elapsed),
+                "{elapsed:?} in {:?}",
+                &took[200..]
+            );
+        }
+    }
+
+    #[test]
     fn save_progress_up_to_the_first_unwritten_batch() {
         let mut batches = Batches::default();
-        batches.running.insert(10, 19);
+        batches.running.insert(10, (19, 10));
         batches.written.insert(20, Done::default());
-        batches.running.insert(30, 39);
+        batches.running.insert(30, (39, 10));
         // Nothing before the batch that still runs
         assert_eq!(10, batches.written_up_to(40));
         assert_eq!(0, batches.take_before(10).len());
