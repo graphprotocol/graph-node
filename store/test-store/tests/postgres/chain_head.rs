@@ -2908,9 +2908,10 @@ fn shrink_as_an_owner_who_is_not_a_superuser() {
         make_room(&store, &nsp).await;
         let hashes = all_hashes(&store, &nsp).await;
         let read = read_blocks(&store, hashes.clone()).await;
+        let before = toast_size(&store, &nsp).await;
 
         // A user who owns the blocks table and may read TOAST tables, but
-        // is no superuser
+        // is no superuser, runs every statement, VACUUM included
         let role = "compress_blocks_owner";
         let owner = names(
             &store,
@@ -2937,6 +2938,7 @@ fn shrink_as_an_owner_who_is_not_a_superuser() {
         let res = store
             .shrink_blocks_as_for_tests(role, &req, &mut TestReporter::default())
             .await;
+        let after = toast_size(&store, &nsp).await;
         for stmt in [
             format!("alter table {nsp}.blocks owner to {owner}"),
             format!("revoke usage on schema pg_toast from {role}"),
@@ -2949,6 +2951,7 @@ fn shrink_as_an_owner_who_is_not_a_superuser() {
 
         let report = res.unwrap();
         assert!(report.rounds > 0 && report.blocks > 0, "{report:?}");
+        assert!(after.toast < before.toast, "{before:?} {after:?}");
         assert_eq!(read, read_blocks(&store, hashes).await);
     })
 }

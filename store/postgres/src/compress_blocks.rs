@@ -667,6 +667,9 @@ pub(crate) struct BlocksCompressor {
     pool: ConnectionPool,
     /// The process id of our VACUUM while it runs, and 0 otherwise
     vacuum_pid: AtomicI32,
+    /// The role that a test runs as, which our VACUUM takes on, too
+    #[cfg(debug_assertions)]
+    role: Option<String>,
 }
 
 /// The connection of a run, which holds the lock that keeps two runs apart.
@@ -736,6 +739,8 @@ impl BlocksCompressor {
             logger,
             pool,
             vacuum_pid: AtomicI32::new(0),
+            #[cfg(debug_assertions)]
+            role: None,
         })
     }
 
@@ -844,12 +849,13 @@ impl BlocksCompressor {
     /// Run as `role` to see what users without some privileges get
     #[cfg(debug_assertions)]
     pub(crate) async fn run_as_for_tests(
-        &self,
+        mut self,
         conn: PermittedConnection,
         role: &str,
         req: &CompressBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<CompressBlocksProgress, StoreError> {
+        self.role = Some(role.to_string());
         let mut conn = CloseOnDrop(Some(conn));
         conn.get()
             .batch_execute(&format!("set role \"{role}\""))
@@ -930,12 +936,13 @@ impl BlocksCompressor {
     /// Shrink as `role` to see what users without some privileges get
     #[cfg(debug_assertions)]
     pub(crate) async fn shrink_as_for_tests(
-        &self,
+        mut self,
         conn: PermittedConnection,
         role: &str,
         req: &ShrinkBlocksRequest,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<ShrinkBlocksReport, StoreError> {
+        self.role = Some(role.to_string());
         let mut conn = CloseOnDrop(Some(conn));
         conn.get()
             .batch_execute(&format!("set role \"{role}\""))
@@ -1659,6 +1666,12 @@ impl BlocksCompressor {
                  set statement_timeout = 0"
             ))
             .await?;
+        #[cfg(debug_assertions)]
+        if let Some(role) = &self.role {
+            vacuum_conn
+                .batch_execute(&format!("set role \"{role}\""))
+                .await?;
+        }
         // If we die without cancelling it, the server stops our VACUUM once
         // it notices that we are gone. Not every platform can notice
         let check = format!(
