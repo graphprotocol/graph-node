@@ -20,9 +20,13 @@ use crate::pool::PermittedConnection;
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{AsyncPgConnection, ConnectionPool, advisory_lock, catalog, copy};
 
-/// Blocks can be large, and we hold a whole batch in memory
-const MAX_BATCH_SIZE: i64 = 100;
+/// We hold a whole batch in memory, so a batch has at most this many blocks,
+/// and ends once its blocks take up this many bytes as they are stored
+const MAX_BATCH_SIZE: i64 = 10_000;
+const MAX_BATCH_BYTES: i64 = 32 << 20;
 const INITIAL_BATCH_SIZE: i64 = 10;
+/// Blocks we try again are few, and we look them up by hash
+const RETRY_BATCH_SIZE: usize = 100;
 /// How long we want one batch to take
 const BATCH_DURATION: Duration = Duration::from_secs(1);
 
@@ -699,20 +703,12 @@ impl BlocksCompressor {
         while state.progress.next_block <= state.progress.last_block {
             self.wait_until_clear(conn, reporter).await?;
 
-            // Skip over gaps in the block numbers
-            let first = number(
-                conn,
-                format!(
-                    "select min(number) as number from {} where number >= {}",
-                    self.blocks, state.progress.next_block
-                ),
-            )
-            .await?;
-            let Some(first) = first.filter(|first| *first <= state.progress.last_block) else {
+            let Some((first, last)) = self
+                .next_batch(conn, &state.progress, pace.batch_size())
+                .await?
+            else {
                 break;
             };
-            let last = (first + pace.batch_size() - 1).min(state.progress.last_block);
-
             let batch = Batch::Numbers { first, last };
             let done = self
                 .rewrite(conn, req.compression, reporter, &batch, &mut state)
@@ -1333,6 +1329,47 @@ impl BlocksCompressor {
         Ok(())
     }
 
+    /// The numbers of the first and last of the next `size` blocks to rewrite,
+    /// fewer if they take up more than `MAX_BATCH_BYTES`. Counting blocks
+    /// rather than numbers keeps batches full where block numbers are sparse
+    async fn next_batch(
+        &self,
+        conn: &mut AsyncPgConnection,
+        progress: &CompressBlocksProgress,
+        size: i64,
+    ) -> Result<Option<(i64, i64)>, StoreError> {
+        #[derive(QueryableByName)]
+        struct Range {
+            #[diesel(sql_type = Nullable<BigInt>)]
+            first: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            last: Option<i64>,
+        }
+
+        let range = sql_query(format!(
+            "select min(number) as first, max(number) as last
+               from (select number,
+                            sum(size) over (order by number
+                                            rows between unbounded preceding
+                                                     and 1 preceding) as before
+                       from (select number,
+                                    pg_column_size(data)
+                                    + coalesce(pg_column_size({ZSTD}), 0) as size
+                               from {} where number between $1 and $2
+                              order by number limit $3) b) s
+              where coalesce(before, 0) < $4",
+            self.blocks
+        ))
+        .bind::<BigInt, _>(progress.next_block)
+        .bind::<BigInt, _>(progress.last_block)
+        .bind::<BigInt, _>(size)
+        .bind::<BigInt, _>(MAX_BATCH_BYTES)
+        .get_result::<Range>(conn)
+        .await?;
+        // A batch covers every block with the numbers in it
+        Ok(range.first.zip(range.last))
+    }
+
     /// Read the blocks in `batch` with what we need to rewrite them with
     /// `compression`
     async fn read(
@@ -1619,7 +1656,7 @@ impl BlocksCompressor {
                 })
                 .await?;
             let hashes = state.retry.clone();
-            for hashes in hashes.chunks(MAX_BATCH_SIZE as usize) {
+            for hashes in hashes.chunks(RETRY_BATCH_SIZE) {
                 self.wait_until_clear(conn, reporter).await?;
                 let batch = Batch::Hashes(hashes);
                 let done = self
@@ -1753,7 +1790,7 @@ mod tests {
         }
         assert_eq!(1, pace.batch_size());
         // Fast batches get bigger, but no bigger than the maximum
-        for _ in 0..10 {
+        for _ in 0..20 {
             pace.adapt(secs(0.001), 0);
         }
         assert_eq!(MAX_BATCH_SIZE, pace.batch_size());
