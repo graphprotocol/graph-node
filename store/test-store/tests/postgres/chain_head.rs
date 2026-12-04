@@ -1906,6 +1906,51 @@ fn time_only_the_work_of_a_batch() {
 }
 
 #[test]
+fn report_the_wal_of_the_whole_run() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 200, 4_000).await;
+        let lsn = async || {
+            let query = "select pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8::text as name";
+            names(&store, query.to_string()).await[0]
+                .parse::<u64>()
+                .unwrap()
+        };
+
+        let before = lsn().await;
+        let mut reporter = TestReporter::default();
+        let res = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await;
+        let run = lsn().await - before;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        // The total covers the WAL up to the end of the run, after its last
+        // VACUUM, and a message says what it is
+        let wal = res.unwrap().wal_bytes;
+        assert!(wal <= run && wal + 100_000 >= run, "{wal} of {run}");
+        let total = format!(
+            "the server wrote {} MB of WAL during the run",
+            wal / 1_000_000
+        );
+        assert!(
+            reporter.messages.contains(&total),
+            "{:?}",
+            reporter.messages
+        );
+    })
+}
+
+#[test]
 fn keep_progress_before_a_batch_that_failed() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {

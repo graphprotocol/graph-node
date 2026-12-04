@@ -63,6 +63,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Marks the statement of our VACUUM so that we never cancel anything else
 const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
 
+const MB: u64 = 1_000_000;
+
 /// The table that a database migration creates for the progress of each
 /// chain's run
 const PROGRESS_TABLE: &str = "public.compress_blocks_progress";
@@ -873,6 +875,13 @@ impl BlocksCompressor {
                 ));
             }
         }
+        // The last report of our progress came before the last batches and
+        // VACUUM wrote their WAL
+        self.meter_wal(conn, &mut pace, &mut state).await?;
+        reporter.message(&format!(
+            "the server wrote {} MB of WAL during the run",
+            state.progress.wal_bytes / MB
+        ));
         Self::left_as_they_were(state.progress)
     }
 
@@ -1741,11 +1750,23 @@ impl BlocksCompressor {
         pace: &mut Pace,
         state: &mut State,
     ) -> Result<(), StoreError> {
+        let pause = self.meter_wal(conn, pace, state).await?;
+        tokio::time::sleep(pause).await;
+        Ok(())
+    }
+
+    /// Count the WAL the server wrote since we last looked, and return how
+    /// long to pause to keep it within our limit
+    async fn meter_wal(
+        &self,
+        conn: &mut AsyncPgConnection,
+        pace: &mut Pace,
+        state: &mut State,
+    ) -> Result<Duration, StoreError> {
         let lsn = self.wal_lsn(conn).await?;
         let (written, pause) = pace.wal(Instant::now(), lsn);
         state.progress.wal_bytes += written;
-        tokio::time::sleep(pause).await;
-        Ok(())
+        Ok(pause)
     }
 
     /// Stop what our workers still do, for when the work that drove them was
