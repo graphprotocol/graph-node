@@ -1613,6 +1613,125 @@ fn uncompress_blocks() {
 }
 
 #[test]
+fn compress_sparse_blocks_in_few_batches() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        // 2,000 blocks spread over 20,000,000 numbers, like the early blocks
+        // of a chain that nodes only fetched here and there
+        add_blocks(&store, &nsp, 100, 2_000, 0).await;
+        execute(
+            &store,
+            format!(
+                "update {nsp}.blocks set number = 100 + (number - 100) * 10000
+                  where number >= 100"
+            ),
+        )
+        .await;
+
+        let mut reporter = TestReporter::default();
+        let progress = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await
+            .unwrap();
+        let batches = reporter
+            .steps
+            .iter()
+            .filter(|step| matches!(step, CompressBlocksStep::Read { .. }))
+            .count();
+        let compressed = count_compressed(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert_eq!(2_003, progress.blocks);
+        assert_eq!(2_003, compressed);
+        // Batches start small and grow while they are quick, whatever the
+        // gaps between the numbers of their blocks
+        assert!(batches <= 50, "{batches} batches");
+    })
+}
+
+#[test]
+fn keep_blocks_with_the_same_number_in_one_batch() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        // Every number from 100 to 139 has 2 blocks, so the first batch ends
+        // at a number that 2 blocks share
+        add_blocks(&store, &nsp, 100, 40, 0).await;
+        execute(
+            &store,
+            format!(
+                "insert into {nsp}.blocks(hash, number, parent_hash, data)
+                 select sha256(hash), number, parent_hash, data
+                   from {nsp}.blocks where number >= 100"
+            ),
+        )
+        .await;
+
+        let mut reporter = TestReporter::default();
+        let progress = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await
+            .unwrap();
+        let reads: Vec<(i64, i64)> = reporter
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                CompressBlocksStep::Read { first, last } => Some((*first, *last)),
+                _ => None,
+            })
+            .collect();
+        let compressed = count_compressed(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert_eq!(83, progress.blocks);
+        assert_eq!(83, compressed);
+        let end = reads[0].1;
+        assert!((100..140).contains(&end), "{reads:?}");
+        assert!(reads[1].0 > end, "{reads:?}");
+    })
+}
+
+#[test]
+fn split_big_blocks_into_small_batches() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        // 10 blocks of 10 MB each are too much to hold in memory at once,
+        // even though a batch of 10 blocks is small by count
+        add_blocks(&store, &nsp, 100, 10, 10_000_000).await;
+
+        let mut reporter = TestReporter::default();
+        let progress = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await
+            .unwrap();
+        let with_100 = reporter.steps.iter().find_map(|step| match step {
+            CompressBlocksStep::Read { first, last } if *first <= 100 && 100 <= *last => {
+                Some(*last)
+            }
+            _ => None,
+        });
+        let compressed = count_compressed(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert_eq!(13, progress.blocks);
+        assert_eq!(13, compressed);
+        let last = with_100.expect("a batch held block 100");
+        assert!(last < 106, "the batch with block 100 ended at {last}");
+    })
+}
+
+#[test]
 fn resume_compressing_blocks() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
@@ -1643,25 +1762,26 @@ fn resume_compressing_blocks() {
         else {
             panic!("compressing blocks did not stop");
         };
-        assert_eq!((10, 139), (status.next_block, status.last_block));
-        assert_eq!(3, count_compressed(&store, &nsp).await);
-        let first_blocks = xmins(&store, &nsp, 10).await;
+        // The first batch holds 10 blocks: 0 to 2 and 100 to 106
+        assert_eq!((107, 139), (status.next_block, status.last_block));
+        assert_eq!(10, count_compressed(&store, &nsp).await);
+        let first_blocks = xmins(&store, &nsp, 107).await;
 
         // Continuing starts where the first run stopped and compresses every
         // other block once
         let mut reporter = TestReporter::default();
         let progress = store.compress_blocks(&req, &mut reporter).await.unwrap();
-        assert_eq!(40, progress.blocks);
+        assert_eq!(33, progress.blocks);
         assert!(
             matches!(
                 reporter.steps[0],
-                CompressBlocksStep::Read { first: 100, .. }
+                CompressBlocksStep::Read { first: 107, .. }
             ),
             "{:?}",
             reporter.steps
         );
         assert_eq!(43, count_compressed(&store, &nsp).await);
-        assert_eq!(first_blocks, xmins(&store, &nsp, 10).await);
+        assert_eq!(first_blocks, xmins(&store, &nsp, 107).await);
         execute(
             &store,
             format!("delete from {nsp}.blocks where number >= 100"),
