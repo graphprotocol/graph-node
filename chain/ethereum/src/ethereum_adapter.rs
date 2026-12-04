@@ -2032,8 +2032,9 @@ pub(crate) fn log_triggers_with_receipts(
         .map(|log| {
             let receipt = log
                 .transaction_hash
+                .and_then(|txn| receipts_by_hash.get(&txn))
                 .filter(|_| log_requires_receipt(log_filter, &log))
-                .and_then(|txn| receipts_by_hash.get(&txn).cloned());
+                .cloned();
             EthereumTrigger::Log(LogRef::FullLog(Arc::new(log), receipt))
         })
         .collect()
