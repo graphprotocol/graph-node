@@ -1999,27 +1999,25 @@ pub(crate) fn parse_log_triggers(
 
     for receipt in &block.transaction_receipts {
         for (index, log) in receipt.logs().iter().enumerate() {
-            let requires_transaction_receipt = log
-                .topics()
-                .first()
-                .map(|signature| {
-                    log_filter.requires_transaction_receipt(
-                        signature,
-                        Some(&log.address()),
-                        log.topics(),
-                    )
-                })
-                .unwrap_or(false);
-
             triggers.push(EthereumTrigger::Log(LogRef::LogPosition(LogPosition {
                 index,
                 receipt: receipt.cheap_clone(),
-                requires_transaction_receipt,
+                requires_transaction_receipt: log_requires_receipt(log_filter, log),
             })));
         }
     }
 
     triggers
+}
+
+/// Whether a handler for `log` declared `receipt: true`.
+fn log_requires_receipt(log_filter: &EthereumLogFilter, log: &alloy::rpc::types::Log) -> bool {
+    log.topics()
+        .first()
+        .map(|signature| {
+            log_filter.requires_transaction_receipt(signature, Some(&log.address()), log.topics())
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn parse_call_triggers(
@@ -2607,17 +2605,7 @@ async fn get_logs_and_transactions(
     let transaction_hashes_by_block: HashMap<B256, HashSet<B256>> = logs
         .iter()
         .filter(|_| unified_api_version.equal_or_greater_than(&API_VERSION_0_0_7))
-        .filter(|log| {
-            if let Some(signature) = log.topics().first() {
-                log_filter.requires_transaction_receipt(
-                    signature,
-                    Some(&log.address()),
-                    log.topics(),
-                )
-            } else {
-                false
-            }
-        })
+        .filter(|log| log_requires_receipt(&log_filter, log))
         .filter_map(|log| {
             if let (Some(block), Some(txn)) = (log.block_hash, log.transaction_hash) {
                 Some((block, txn))
