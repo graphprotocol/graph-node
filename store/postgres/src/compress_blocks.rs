@@ -1681,7 +1681,14 @@ impl BlocksCompressor {
                         }
                         Err(e) => {
                             batches.failed = Some(batches.failed.map_or(first, |f| f.min(first)));
-                            error.get_or_insert(e);
+                            // Only the first error ends the run, so say what the
+                            // others were
+                            match &error {
+                                None => error = Some(e),
+                                Some(_) => reporter.message(&format!(
+                                    "writing the batch from block {first} on failed, too: {e}"
+                                )),
+                            }
                         }
                     }
                     self.save(conn, reporter, state, &mut batches, next).await?;
