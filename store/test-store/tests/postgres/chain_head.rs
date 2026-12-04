@@ -1857,6 +1857,161 @@ fn batches_are_written_at_the_same_time() {
 }
 
 #[test]
+fn time_only_the_work_of_a_batch() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 100, 1_000).await;
+
+        // The run takes 2s to answer that the first batch was read
+        let mut held = false;
+        let mut reporter = TestReporter::with_hook(move |step| {
+            let now = !held && matches!(step, CompressBlocksStep::Read { .. });
+            held |= now;
+            async move {
+                if now {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let res = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+        res.unwrap();
+
+        // The first batch has 10 blocks, 0 to 2 and 100 to 106, and waiting
+        // for the run must not make the next one smaller
+        let reads: Vec<(i64, i64)> = reporter
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                CompressBlocksStep::Read { first, last } => Some((*first, *last)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((0, 106), reads[0], "{reads:?}");
+        let (first, last) = reads[1];
+        assert!(last - first + 1 >= 10, "{reads:?}");
+    })
+}
+
+#[test]
+fn report_the_wal_of_the_whole_run() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 200, 4_000).await;
+        let lsn = async || {
+            let query = "select pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8::text as name";
+            names(&store, query.to_string()).await[0]
+                .parse::<u64>()
+                .unwrap()
+        };
+
+        let before = lsn().await;
+        let mut reporter = TestReporter::default();
+        let res = store
+            .compress_blocks(&compress_request(BlockCompression::Zstd(1)), &mut reporter)
+            .await;
+        let run = lsn().await - before;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        // The total covers the WAL up to the end of the run, after its last
+        // VACUUM, and a message says what it is
+        let wal = res.unwrap().wal_bytes;
+        assert!(wal <= run && wal + 100_000 >= run, "{wal} of {run}");
+        let total = format!(
+            "the server wrote {} MB of WAL during the run",
+            wal / 1_000_000
+        );
+        assert!(
+            reporter.messages.contains(&total),
+            "{:?}",
+            reporter.messages
+        );
+    })
+}
+
+#[test]
+fn report_every_batch_that_failed() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 100, 1_000).await;
+
+        // Of the first 4 batches of 10 blocks, the second and third fail
+        execute(
+            &store,
+            format!(
+                "create function {nsp}.fail_some() returns trigger language plpgsql as $$
+                 begin
+                   if new.number in (110, 120) then
+                     raise exception 'writing block % failed', new.number;
+                   end if;
+                   return new;
+                 end $$"
+            ),
+        )
+        .await;
+        execute(
+            &store,
+            format!(
+                "create trigger fail_some before update on {nsp}.blocks
+                   for each row execute function {nsp}.fail_some()"
+            ),
+        )
+        .await;
+
+        let req = CompressBlocksRequest {
+            jobs: 4,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let mut reporter = TestReporter::default();
+        let res = store.compress_blocks(&req, &mut reporter).await;
+        execute(&store, format!("drop trigger fail_some on {nsp}.blocks")).await;
+        execute(&store, format!("drop function {nsp}.fail_some()")).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        // The run fails with 1 of the errors and reports the other
+        let err = res.unwrap_err().to_string();
+        let said = format!("{err}\n{}", reporter.messages.join("\n"));
+        for block in [110, 120] {
+            assert!(
+                said.contains(&format!("writing block {block} failed")),
+                "{said}"
+            );
+        }
+    })
+}
+
+#[test]
 fn keep_progress_before_a_batch_that_failed() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {

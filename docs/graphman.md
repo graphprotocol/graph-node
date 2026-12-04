@@ -450,7 +450,8 @@ role, and refuses to start without it when there are replicas.
 - At the default `--max-rate` of 20 MB/s that means about 22 hours per TB of blocks, again measured on test
   data: the time is roughly the old size of the blocks times 1.6, divided by `--max-rate`. That needs enough
   `--jobs` to reach `--max-rate`, since each job waits for the disk while it reads and writes a batch.
-- The disk needs room for the table to grow by up to twice `--vacuum-every`, which by default is the larger of
+- The disk needs room for the table to grow by up to twice `--vacuum-every`, plus the batches still being written
+  when that is reached: up to `--jobs` minus 1 of at most 32 MiB each. `--vacuum-every` is by default the larger of
   1 GiB and the size of the index of the `blocks` table's TOAST table, or half again as much for blocks of a few
   KB, whose TOAST chunks leave some space unused (plus, when uncompressing, the difference between the
   uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL written until the next
