@@ -552,6 +552,21 @@ fn shrink_window_pages(window: u64, page: u64, pages: u64) -> u64 {
         .max(1)
 }
 
+/// How many of the blocks that take up `sizes` go into the next batch: at
+/// most `size`, and none after those that take up `MAX_BATCH_BYTES`
+fn batch_len(sizes: &[i64], size: i64) -> usize {
+    let mut total = 0;
+    sizes
+        .iter()
+        .take(size.max(1) as usize)
+        .take_while(|block| {
+            let before = total;
+            total += **block;
+            before < MAX_BATCH_BYTES
+        })
+        .count()
+}
+
 /// How much to do at once, and how long to pause after that
 struct Pace {
     batch_size: AdaptiveBatchSize,
@@ -1188,43 +1203,49 @@ impl BlocksCompressor {
     }
 
     /// The blocks that own values stored in the pages `first` up to `end` of
-    /// the TOAST table, and how many values there belong to blocks we do not
-    /// know about
+    /// the TOAST table with the size of all their values, and how many values
+    /// there belong to blocks we do not know about
     async fn owners(
         &self,
         conn: &mut AsyncPgConnection,
         toast: &str,
         first: u64,
         end: u64,
-    ) -> Result<(Vec<Vec<u8>>, u64), StoreError> {
+    ) -> Result<(Vec<(Vec<u8>, i64)>, u64), StoreError> {
         #[derive(QueryableByName)]
         struct Owner {
             #[diesel(sql_type = Nullable<Bytea>)]
             hash: Option<Vec<u8>>,
             #[diesel(sql_type = BigInt)]
             values: i64,
+            #[diesel(sql_type = BigInt)]
+            size: i64,
         }
 
         // Postgres reads only these pages with a TID range scan
         let owners = sql_query(format!(
             "with ids as (select distinct chunk_id from {toast}
-                           where ctid >= '({first},0)'::tid and ctid < '({end},0)'::tid)
-             select c.hash, count(*)::int8 as values
-               from ids left join {chunks} c on c.chunk_id = ids.chunk_id
-              group by c.hash",
+                           where ctid >= '({first},0)'::tid and ctid < '({end},0)'::tid),
+                  owners as (select c.hash, count(*)::int8 as n
+                               from ids left join {chunks} c on c.chunk_id = ids.chunk_id
+                              group by c.hash)
+             select o.hash, o.n as values,
+                    coalesce((select sum(s.size) from {chunks} s where s.hash = o.hash), 0)::int8
+                      as size
+               from owners o",
             chunks = CHUNKS_TABLE
         ))
         .load::<Owner>(conn)
         .await?;
-        let mut hashes = Vec::new();
+        let mut blocks = Vec::new();
         let mut unknown = 0;
         for owner in owners {
             match owner.hash {
-                Some(hash) => hashes.push(hash),
+                Some(hash) => blocks.push((hash, owner.size)),
                 None => unknown += owner.values as u64,
             }
         }
-        Ok((hashes, unknown))
+        Ok((blocks, unknown))
     }
 
     async fn shrink_rounds(
@@ -1351,19 +1372,20 @@ impl BlocksCompressor {
         let mut last_report = Instant::now();
         while first < pages {
             let end = (first + slice).min(pages);
-            let (mut hashes, mut strangers) = self.owners(conn, name, first, end).await?;
+            let (mut blocks, mut strangers) = self.owners(conn, name, first, end).await?;
             if strangers > 0 && !mapped {
                 self.map_chunks(conn).await?;
                 mapped = true;
-                (hashes, strangers) = self.owners(conn, name, first, end).await?;
+                (blocks, strangers) = self.owners(conn, name, first, end).await?;
             }
             unknown += strangers;
             // Blocks we moved this round may have landed in a later slice
-            hashes.retain(|hash| !moved.contains(hash));
+            blocks.retain(|(hash, _)| !moved.contains(hash));
+            let (hashes, sizes): (Vec<_>, Vec<_>) = blocks.into_iter().unzip();
 
             let mut start = 0;
             while start < hashes.len() {
-                let end = (start + pace.batch_size().max(1) as usize).min(hashes.len());
+                let end = start + batch_len(&sizes[start..], pace.batch_size());
                 let batch = &hashes[start..end];
                 self.wait_until_clear(conn, reporter, state).await?;
                 let done = self

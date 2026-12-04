@@ -2919,6 +2919,56 @@ fn shrink_moves_blocks_as_they_are() {
 }
 
 #[test]
+fn shrink_moves_big_blocks_in_small_batches() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the first 6 of 12 blocks of 12 MB frees space at the start
+        // of the table for the last 6, which are too big to move all at once
+        add_blocks(&store, &nsp, 100, 12, 12_000_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 106"),
+        )
+        .await;
+        execute(&store, format!("vacuum {nsp}.blocks")).await;
+
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            window: Some(72 << 20),
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let batches: Vec<usize> = reporter
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                CompressBlocksStep::Moving { blocks } => Some(*blocks),
+                _ => None,
+            })
+            .collect();
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.blocks >= 6, "{report:?}");
+        // A batch ends once its blocks take up 32 MiB
+        assert!(batches.iter().all(|blocks| *blocks <= 3), "{batches:?}");
+    })
+}
+
+#[test]
 fn shrink_keeps_its_map_in_a_temporary_table() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
