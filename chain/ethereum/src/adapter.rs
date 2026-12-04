@@ -2337,3 +2337,90 @@ fn requires_transaction_receipt_has_or_semantics_across_handlers() {
         );
     }
 }
+
+#[test]
+fn log_triggers_carry_the_same_receipts_in_range_scans_and_near_the_chain_head() {
+    use crate::ethereum_adapter::{log_triggers_with_receipts, parse_log_triggers};
+    use crate::trigger::EthereumTrigger;
+    use graph::components::ethereum::{AnyTransactionReceiptBare, EthereumBlock};
+    use graph::prelude::serde_json::json;
+
+    let address = |value: u64| Address::left_padding_from(&value.to_be_bytes());
+    let b256 = |value: u64| B256::left_padding_from(&value.to_be_bytes());
+    let contract = address(1);
+    let event_with_receipt = b256(2);
+    let event_without_receipt = b256(3);
+    let tx_hash = b256(4);
+    let block_hash = b256(5);
+
+    // 2 handlers on the same contract, and only 1 of them declared `receipt: true`.
+    let mut filter = EthereumLogFilter::default();
+    for (event, receipt) in [(event_with_receipt, true), (event_without_receipt, false)] {
+        filter.contracts_and_events_graph.or_add_edge(
+            LogFilterNode::Contract(contract),
+            LogFilterNode::Event(event),
+            receipt,
+        );
+    }
+
+    // 1 transaction that emits both events.
+    let logs = json!(
+        [event_with_receipt, event_without_receipt]
+            .iter()
+            .enumerate()
+            .map(|(index, event)| json!({
+                "address": contract,
+                "topics": [event],
+                "data": "0x",
+                "blockHash": block_hash,
+                "blockNumber": "0x1",
+                "transactionHash": tx_hash,
+                "transactionIndex": "0x0",
+                "logIndex": format!("0x{index:x}"),
+                "removed": false,
+            }))
+            .collect::<Vec<_>>()
+    );
+    let receipt: AnyTransactionReceiptBare = serde_json::from_value(json!({
+        "type": "0x2",
+        "status": "0x1",
+        "cumulativeGasUsed": "0x5208",
+        "gasUsed": "0x5208",
+        "effectiveGasPrice": "0x1",
+        "logs": logs,
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "transactionHash": tx_hash,
+        "transactionIndex": "0x0",
+        "blockHash": block_hash,
+        "blockNumber": "0x1",
+        "from": address(6),
+        "to": contract,
+        "contractAddress": null,
+    }))
+    .unwrap();
+    let receipt = Arc::new(receipt);
+
+    let has_receipt = |triggers: Vec<EthereumTrigger>| -> Vec<bool> {
+        triggers
+            .iter()
+            .map(|trigger| match trigger {
+                EthereumTrigger::Log(log) => log.receipt().is_some(),
+                other => panic!("expected a log trigger, got {other:?}"),
+            })
+            .collect()
+    };
+
+    // Near the chain head, log triggers come from the block's receipts.
+    let block = EthereumBlock {
+        transaction_receipts: vec![receipt.clone()],
+        ..Default::default()
+    };
+    let near_head = has_receipt(parse_log_triggers(&filter, &block));
+    assert_eq!(near_head, vec![true, false]);
+
+    // In a range scan, they come from `eth_getLogs` and the receipts fetched for them.
+    let receipts_by_hash = HashMap::from([(tx_hash, receipt.clone())]);
+    let logs = serde_json::from_value(logs).unwrap();
+    let range_scan = has_receipt(log_triggers_with_receipts(&filter, logs, &receipts_by_hash));
+    assert_eq!(range_scan, near_head);
+}

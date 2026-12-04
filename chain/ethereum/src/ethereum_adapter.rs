@@ -2020,6 +2020,25 @@ fn log_requires_receipt(log_filter: &EthereumLogFilter, log: &alloy::rpc::types:
         .unwrap_or(false)
 }
 
+/// Turns logs from `eth_getLogs` into triggers. Like `parse_log_triggers`, a log carries its
+/// transaction's receipt only if one of its handlers declared `receipt: true`, even when another
+/// log in the same transaction caused the receipt to be fetched.
+pub(crate) fn log_triggers_with_receipts(
+    log_filter: &EthereumLogFilter,
+    logs: Vec<alloy::rpc::types::Log>,
+    receipts_by_hash: &HashMap<B256, Arc<AnyTransactionReceiptBare>>,
+) -> Vec<EthereumTrigger> {
+    logs.into_iter()
+        .map(|log| {
+            let receipt = log
+                .transaction_hash
+                .filter(|_| log_requires_receipt(log_filter, &log))
+                .and_then(|txn| receipts_by_hash.get(&txn).cloned());
+            EthereumTrigger::Log(LogRef::FullLog(Arc::new(log), receipt))
+        })
+        .collect()
+}
+
 pub(crate) fn parse_call_triggers(
     call_filter: &EthereumCallFilter,
     block: &EthereumBlockWithCalls,
@@ -2632,18 +2651,11 @@ async fn get_logs_and_transactions(
     )
     .await?;
 
-    // Associate each log with its receipt, when possible
-    let mut log_triggers = Vec::new();
-    for log in logs.into_iter() {
-        let optional_receipt = log
-            .transaction_hash
-            .and_then(|txn| transaction_receipts_by_hash.get(&txn).cloned());
-
-        let value = EthereumTrigger::Log(LogRef::FullLog(Arc::new(log), optional_receipt));
-        log_triggers.push(value);
-    }
-
-    Ok(log_triggers)
+    Ok(log_triggers_with_receipts(
+        &log_filter,
+        logs,
+        &transaction_receipts_by_hash,
+    ))
 }
 
 /// Tries to retrive all transaction receipts for a set of transaction hashes.
