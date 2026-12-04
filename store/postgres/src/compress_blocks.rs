@@ -1456,8 +1456,9 @@ impl BlocksCompressor {
         Ok(())
     }
 
-    /// Make sure the pool has every connection the run needs, since it waits
-    /// for them without end
+    /// Make sure the pool has every connection the run needs. With fewer, getting
+    /// one waits without end for a permit, and then fails once it waited longer than
+    /// GRAPH_STORE_CONNECTION_TIMEOUT for a connection, which marks the pool unavailable
     fn check_pool(&self, jobs: usize) -> Result<(), StoreError> {
         let needed = CompressBlocksRequest::connections_for(jobs);
         let size = self.pool.max_size()?;
