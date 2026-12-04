@@ -1207,16 +1207,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut config = Cfg::load(&logger, &opt.clone().into()).context("Configuration error")?;
-    if opt.pool_size > 0 && !opt.cmd.use_configured_pool_size() {
-        // Override pool size from configuration, with room for every
-        // connection the command uses at once
-        let pool_size = match opt.cmd.connections_needed() {
-            Some(needed) if needed > opt.pool_size => {
-                println!("raising --pool-size to {needed}, which this command needs");
-                needed
-            }
-            _ => opt.pool_size,
-        };
+    if let Some(pool_size) = pool_size_override(opt.pool_size, &opt.cmd) {
+        if pool_size > opt.pool_size {
+            println!("raising --pool-size to {pool_size}, which this command needs");
+        }
         for shard in config.stores.values_mut() {
             shard.pool_size = PoolSize::Fixed(pool_size);
             for replica in shard.replicas.values_mut() {
@@ -1891,6 +1885,18 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// The size that `--pool-size` gives every pool, raised to the connections the
+/// command uses at once, or `None` to keep the sizes in the configuration
+fn pool_size_override(pool_size: u32, cmd: &Command) -> Option<u32> {
+    if pool_size == 0 || cmd.use_configured_pool_size() {
+        return None;
+    }
+    Some(
+        cmd.connections_needed()
+            .map_or(pool_size, |needed| needed.max(pool_size)),
+    )
+}
+
 fn parse_duration_in_secs(s: &str) -> Result<Duration, ParseIntError> {
     Ok(Duration::from_secs(s.parse()?))
 }
@@ -1905,5 +1911,38 @@ fn make_deployment_selector(
         DeploymentSearch::Hash { hash, shard } => Subgraph { hash, shard },
         DeploymentSearch::All => All,
         DeploymentSearch::Deployment { namespace } => Schema(namespace),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pool size graphman uses when it is run with `args`
+    fn pool_size(args: &[&str]) -> Option<u32> {
+        let opt = Opt::try_parse_from(["graphman", "--config", "config.toml"].iter().chain(args))
+            .unwrap();
+        pool_size_override(opt.pool_size, &opt.cmd)
+    }
+
+    #[test]
+    fn compress_blocks_run_raises_the_pool_size() {
+        let run = ["chain", "compress-blocks", "mainnet", "run"];
+        let with = |extra: &[&'static str]| [&run[..], extra].concat();
+
+        // A connection for each of the 4 jobs by default, 1 for the run and
+        // 1 for VACUUM
+        assert_eq!(Some(6), pool_size(&run));
+        assert_eq!(Some(10), pool_size(&with(&["--jobs", "8"])));
+        assert_eq!(Some(3), pool_size(&with(&["--jobs", "1"])));
+        // A larger --pool-size stays, and 0 keeps the configured sizes
+        assert_eq!(
+            Some(20),
+            pool_size(&[&["--pool-size", "20"], &run[..]].concat())
+        );
+        assert_eq!(None, pool_size(&[&["--pool-size", "0"], &run[..]].concat()));
+        // Other commands get --pool-size as it is
+        let status = ["chain", "compress-blocks", "mainnet", "status"];
+        assert_eq!(Some(3), pool_size(&status));
     }
 }
