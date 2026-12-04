@@ -966,6 +966,7 @@ impl BlocksCompressor {
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<ShrinkBlocksReport, StoreError> {
         self.check_shrink(conn).await?;
+        self.check_owner(conn).await?;
         if !self.storage.has_zstd_column(conn).await? {
             let Some(BlockCompression::Zstd(_)) = req.compression else {
                 return Err(anyhow!(
@@ -977,7 +978,6 @@ impl BlocksCompressor {
             };
             self.add_zstd_column(conn, reporter).await?;
         }
-        self.check_owner(conn).await?;
 
         let name = text(
             conn,

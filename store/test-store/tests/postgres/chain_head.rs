@@ -2954,6 +2954,55 @@ fn shrink_as_an_owner_who_is_not_a_superuser() {
 }
 
 #[test]
+fn only_the_owner_can_shrink_without_the_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+
+        // A user who may write the blocks table and read TOAST tables but
+        // does not own the table learns at once that it can not shrink it
+        let role = "compress_blocks_not_owner";
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role}")).await;
+        for stmt in [
+            format!("grant usage on schema {nsp} to {role}"),
+            format!("grant usage on schema pg_toast to {role}"),
+            format!("grant select, update on {nsp}.blocks to {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        let mut reporter = TestReporter {
+            allow_pauses: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.shrink_blocks_as_for_tests(role, &shrink_request(), &mut reporter),
+        )
+        .await;
+        let waited = start.elapsed();
+        execute(&store, format!("drop owned by {role}")).await;
+        execute(&store, format!("drop role {role}")).await;
+        let storage = column_storage(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+        restore_column(&store, &nsp).await;
+
+        let err = res.expect("shrinking did not end").unwrap_err().to_string();
+        assert!(err.contains("only its owner"), "{err}");
+        assert!(waited < Duration::from_secs(5), "failed after {waited:?}");
+        assert_eq!(None, storage);
+    })
+}
+
+#[test]
 fn shrink_while_a_node_writes_blocks() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
