@@ -1879,17 +1879,22 @@ impl BlocksCompressor {
     ) -> Result<Done, StoreError> {
         let start = Instant::now();
         let rows = self.read(conn, batch, compression).await?;
+        // A worker waits here until the run has time for it, which says
+        // nothing about how big the next batch can be
+        let mut waited = Duration::ZERO;
         if let Batch::Numbers { first, last } = batch {
+            let asked = Instant::now();
             reporter
                 .reached(CompressBlocksStep::Read {
                     first: *first,
                     last: *last,
                 })
                 .await?;
+            waited = asked.elapsed();
         }
         let (rewrites, failed) = Self::plan(rows, compression, reporter).await?;
         let mut done = self.write(conn, rewrites, failed).await?;
-        done.elapsed = start.elapsed();
+        done.elapsed = start.elapsed().saturating_sub(waited);
         Ok(done)
     }
 
