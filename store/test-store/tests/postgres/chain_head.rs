@@ -2085,20 +2085,19 @@ fn compress_blocks_needs_migration() {
 }
 
 #[test]
-fn undo_grows_the_table_without_pausing() {
+fn undo_grows_the_table_without_stopping() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
         let Some(nsp) = private_namespace(&store).await else {
             return;
         };
         reset_compress_blocks(&store, &nsp).await;
-        add_blocks(&store, &nsp, 100, 200, 16_000).await;
+        add_blocks(&store, &nsp, 100, 20_000, 4_000).await;
         compress_blocks(&store, BlockCompression::Zstd(1))
             .await
             .unwrap();
         // Leave no free space in the table, so uncompressing the blocks has
-        // to grow it by much more than twice what we rewrite between two
-        // runs of VACUUM
+        // to grow it by much more than what we rewrite between two VACUUMs
         execute(&store, format!("vacuum full {nsp}.blocks")).await;
 
         let req = CompressBlocksRequest {
@@ -2112,13 +2111,90 @@ fn undo_grows_the_table_without_pausing() {
         reset_compress_blocks(&store, &nsp).await;
 
         let progress = res.unwrap();
-        assert_eq!(203, progress.blocks);
+        assert_eq!(20_003, progress.blocks);
         assert!(!raw.is_compressed());
     })
 }
 
 #[test]
-fn pause_when_the_table_grows_too_much() {
+fn compress_small_blocks_without_stopping() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        // Blocks of about 2 KB are kept in the TOAST table, but compressed
+        // they fit in the row, so the table's main part grows by them while
+        // the space they free in the TOAST table can not hold them
+        add_blocks(&store, &nsp, 100, 5_000, 2_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(64 * 1024),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        let compressed = count_compressed(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let progress = res.unwrap();
+        assert_eq!(5_003, progress.blocks);
+        assert_eq!(5_003, compressed);
+    })
+}
+
+#[test]
+fn blocks_that_nodes_add_do_not_stop_the_run() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 1_000, 16_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+
+        // While we work, nodes add many more blocks than we rewrite between
+        // two runs of VACUUM
+        let node = store.cheap_clone();
+        let node_nsp = nsp.clone();
+        let mut added = false;
+        let mut reporter = TestReporter::with_hook(move |step| {
+            let now = !added && matches!(step, CompressBlocksStep::Written { .. });
+            added |= now;
+            let (node, nsp) = (node.cheap_clone(), node_nsp.clone());
+            async move {
+                if now {
+                    add_blocks(&node, &nsp, 1_000_000, 2_000, 16_000).await;
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(64 * 1024),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store.compress_blocks(&req, &mut reporter).await;
+        let added = names(
+            &store,
+            format!("select hash::text as name from {nsp}.blocks where number >= 1000000"),
+        )
+        .await
+        .len();
+        reset_compress_blocks(&store, &nsp).await;
+
+        let progress = res.unwrap();
+        assert_eq!(1_003, progress.blocks);
+        assert_eq!(2_000, added);
+    })
+}
+
+#[test]
+fn stop_when_vacuum_can_not_clean_up() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
         use diesel_async::SimpleAsyncConnection as _;
@@ -2127,13 +2203,11 @@ fn pause_when_the_table_grows_too_much() {
             return;
         };
         reset_compress_blocks(&store, &nsp).await;
-        // Enough blocks that what we write is much more than twice a batch
-        add_blocks(&store, &nsp, 100, 1_000, 16_000).await;
-        // Free space that earlier tests left in the table would hide growth
-        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        // Enough blocks for many runs of VACUUM
+        add_blocks(&store, &nsp, 100, 2_000, 16_000).await;
 
-        // An old snapshot keeps VACUUM from removing the blocks we rewrite,
-        // and the table grows by everything we write
+        // An old snapshot keeps VACUUM from removing the rows we rewrite.
+        // Like graphman, let the run carry on after pauses
         let mut holder = store.get_conn_for_test().await.unwrap();
         holder
             .batch_execute("begin isolation level repeatable read; select 1")
@@ -2143,14 +2217,32 @@ fn pause_when_the_table_grows_too_much() {
             vacuum_every: Some(64 * 1024),
             ..compress_request(BlockCompression::Zstd(1))
         };
-        let res = store
+        let mut reporter = TestReporter {
+            allow_pauses: true,
+            ..Default::default()
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(120),
+            store.compress_blocks(&req, &mut reporter),
+        )
+        .await;
+        holder.batch_execute("commit").await.unwrap();
+        let stopped_at = count_compressed(&store, &nsp).await;
+
+        // Once the snapshot is gone, running again continues where the
+        // first run stopped
+        let rerun = store
             .compress_blocks(&req, &mut TestReporter::default())
             .await;
-        holder.batch_execute("commit").await.unwrap();
+        let compressed = count_compressed(&store, &nsp).await;
         reset_compress_blocks(&store, &nsp).await;
 
-        let err = res.unwrap_err().to_string();
-        assert!(err.contains("grew from"), "{err}");
+        let err = res.expect("the run did not stop").unwrap_err().to_string();
+        assert!(err.contains("holds back"), "{err}");
+        assert!(err.contains("running the command again"), "{err}");
+        assert!(0 < stopped_at && stopped_at < 2_003, "{stopped_at}");
+        assert_eq!(2_003 - stopped_at, rerun.unwrap().blocks);
+        assert_eq!(2_003, compressed);
     })
 }
 

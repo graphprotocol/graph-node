@@ -54,8 +54,6 @@ const CANCEL_WAIT: Duration = Duration::from_secs(10);
 /// Marks the statement of our VACUUM so that we never cancel anything else
 const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
 
-const MB: u64 = 1_000_000;
-
 /// The table that a database migration creates for the progress of each
 /// chain's run
 const PROGRESS_TABLE: &str = "public.compress_blocks_progress";
@@ -118,14 +116,6 @@ pub enum CompressBlocksPause {
     VacuumGaveWay { table: String, waiters: Vec<String> },
     /// We could not add the column for compressed blocks yet
     NoColumn { table: String },
-    /// The table grew by more than we allow, which happens when VACUUM can
-    /// not clean up after us
-    Growth {
-        table: String,
-        start: u64,
-        size: u64,
-        limit: u64,
-    },
 }
 
 impl fmt::Display for CompressBlocksPause {
@@ -145,19 +135,6 @@ impl fmt::Display for CompressBlocksPause {
             CompressBlocksPause::NoColumn { table } => write!(
                 f,
                 "could not add the column {ZSTD} to {table} yet; trying again later"
-            ),
-            CompressBlocksPause::Growth {
-                table,
-                start,
-                size,
-                limit,
-            } => write!(
-                f,
-                "{table} grew from {} MB to {} MB, more than the {} MB we allow; \
-                 something may keep VACUUM from cleaning up",
-                start / MB,
-                size / MB,
-                limit / MB
             ),
         }
     }
@@ -406,19 +383,28 @@ struct Done {
     wal_bytes: u64,
 }
 
+/// How many rows of a table were ever updated or deleted, and how many are
+/// dead, as the statistics count them
+#[derive(QueryableByName)]
+struct RowStats {
+    #[diesel(sql_type = BigInt)]
+    changed: i64,
+    #[diesel(sql_type = BigInt)]
+    dead: i64,
+}
+
 /// The progress of a run and the blocks it needs to try again
 struct State {
     progress: CompressBlocksProgress,
     retry: Vec<Vec<u8>>,
     /// Run VACUUM after rewriting this many bytes of blocks
     vacuum_every: u64,
-    /// How many bytes of blocks we rewrote since the last VACUUM
+    /// How many bytes of blocks, in how many rows, we rewrote since the last
+    /// VACUUM
     since_vacuum: u64,
-    /// The most bytes of blocks we rewrote between two runs of VACUUM, which
-    /// can be more than `vacuum_every` since we only check after each batch
-    most_between_vacuums: u64,
-    /// The size of the table when we started
-    start_size: u64,
+    rows_since_vacuum: u64,
+    /// Whether the server counts the dead rows VACUUM leaves behind as it ends
+    counts_dead_rows: bool,
 }
 
 /// Compress the blocks of a chain that has its own schema
@@ -648,10 +634,10 @@ impl BlocksCompressor {
 
         let mut state = self.start(conn, req.compression, reporter).await?;
         state.vacuum_every = self.vacuum_every(conn, req).await?;
-        state.start_size = self.total_size(conn).await?;
+        state.counts_dead_rows = self.counts_dead_rows(conn, reporter).await?;
         let mut pace = Pace::new(req.max_wal_rate);
         while state.progress.next_block <= state.progress.last_block {
-            self.wait_until_clear(conn, reporter, &state).await?;
+            self.wait_until_clear(conn, reporter).await?;
 
             // Skip over gaps in the block numbers
             let first = number(
@@ -698,10 +684,17 @@ impl BlocksCompressor {
         }
 
         self.retry(conn, req, reporter, &mut state, &pace).await?;
-        // Make the space of the last blocks we rewrote available, too
+        // Make the space of the last blocks we rewrote available, too. Stopping
+        // now would not keep the table from growing
         if state.since_vacuum > 0 {
-            self.vacuum(conn, reporter, &pace, &mut state, false)
+            let held = self
+                .vacuum(conn, reporter, &pace, &mut state, false)
                 .await?;
+            if let Some(held) = held {
+                reporter.message(&format!(
+                    "{held}; their space is reused once that is resolved and VACUUM runs again"
+                ));
+            }
         }
         Self::left_as_they_were(state.progress)
     }
@@ -793,15 +786,23 @@ impl BlocksCompressor {
         pace: &Pace,
         state: &mut State,
     ) -> Result<(), StoreError> {
-        if state.since_vacuum >= state.vacuum_every {
-            self.vacuum(conn, reporter, pace, state, false).await?;
+        if state.since_vacuum < state.vacuum_every {
+            return Ok(());
         }
-        Ok(())
+        match self.vacuum(conn, reporter, pace, state, false).await? {
+            None => Ok(()),
+            Some(held) => Err(anyhow!(
+                "{held}. Stopped so that the table does not keep growing; every batch written \
+                 so far is saved, and running the command again once that is resolved \
+                 continues from where it stopped"
+            )
+            .into()),
+        }
     }
 
     /// Run VACUUM on the blocks table so that later writes reuse the space
-    /// that rewritten blocks took up, and truncate the empty end of its files
-    /// if `truncate` is set. VACUUM gives way to anybody who needs a lock
+    /// that rewritten blocks took up, truncating its files if `truncate` is
+    /// set. Return what to look for if something holds back its cleanup
     async fn vacuum(
         &self,
         conn: &mut AsyncPgConnection,
@@ -809,9 +810,18 @@ impl BlocksCompressor {
         pace: &Pace,
         state: &mut State,
         truncate: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<String>, StoreError> {
         loop {
             reporter.reached(CompressBlocksStep::Vacuum).await?;
+            let before = if state.counts_dead_rows {
+                // Count the rows we made dead before VACUUM counts what it left
+                sql_query("select pg_stat_force_next_flush()")
+                    .execute(conn)
+                    .await?;
+                Some(self.row_stats(conn).await?)
+            } else {
+                None
+            };
 
             let start = Instant::now();
             let wal_start = self.wal_lsn(conn).await?;
@@ -819,15 +829,20 @@ impl BlocksCompressor {
             let wal_bytes = self.wal_lsn(conn).await?.saturating_sub(wal_start);
             state.progress.wal_bytes += wal_bytes;
             if waiters.is_empty() {
-                state.most_between_vacuums = state.most_between_vacuums.max(state.since_vacuum);
+                let rewritten = state.rows_since_vacuum;
                 state.since_vacuum = 0;
+                state.rows_since_vacuum = 0;
                 reporter.message(&format!(
                     "ran VACUUM on {} in {}s",
                     self.blocks,
                     start.elapsed().as_secs()
                 ));
+                let held = match before {
+                    Some(before) => self.held_back(conn, &before, rewritten).await?,
+                    None => None,
+                };
                 tokio::time::sleep(pace.pause(start.elapsed(), wal_bytes)).await;
-                return Ok(());
+                return Ok(held);
             }
 
             reporter.paused(&CompressBlocksPause::VacuumGaveWay {
@@ -841,11 +856,9 @@ impl BlocksCompressor {
         }
     }
 
-    /// Run VACUUM on another connection, and cancel it when anybody waited
-    /// for a lock on the table for longer than `MAX_LOCK_WAIT` since a VACUUM
-    /// we start does not give way like autovacuum. Return who waited. The
-    /// connection leaves the pool and is closed afterwards, so that a VACUUM
-    /// we stop watching never holds up whoever gets the connection next
+    /// Run VACUUM and cancel it once anybody waited `MAX_LOCK_WAIT` for a lock
+    /// on the table; return who waited. Its connection leaves the pool, so a
+    /// VACUUM we stop watching never holds up whoever gets that connection next
     async fn try_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
@@ -1139,8 +1152,8 @@ impl BlocksCompressor {
             retry: row.retry,
             vacuum_every: MIN_VACUUM_EVERY,
             since_vacuum: 0,
-            most_between_vacuums: 0,
-            start_size: 0,
+            rows_since_vacuum: 0,
+            counts_dead_rows: false,
         }))
     }
 
@@ -1158,63 +1171,72 @@ impl BlocksCompressor {
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
-        state: &State,
     ) -> Result<(), StoreError> {
-        self.wait_for_replicas(conn, reporter).await?;
-        self.wait_for_growth(conn, reporter, state).await
+        self.wait_for_replicas(conn, reporter).await
     }
 
-    async fn total_size(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
-        let size = number(
-            conn,
-            format!(
-                "select pg_total_relation_size('{}')::int8 as number",
-                self.blocks
-            ),
-        )
-        .await?;
-        Ok(size.unwrap_or(0) as u64)
-    }
-
-    /// The table should grow by no more than the bytes our new values add
-    /// over the old ones, which is nothing when we compress, plus twice what
-    /// we rewrite between two runs of VACUUM. If it grows by much more,
-    /// VACUUM is not doing its job
-    fn growth_limit(state: &State) -> u64 {
-        let added = state
-            .progress
-            .new_bytes
-            .saturating_sub(state.progress.old_bytes);
-        let between_vacuums = state
-            .vacuum_every
-            .max(state.most_between_vacuums)
-            .max(state.since_vacuum);
-        state
-            .start_size
-            .saturating_add(added)
-            .saturating_add(between_vacuums.saturating_mul(2))
-    }
-
-    async fn wait_for_growth(
+    /// Whether VACUUM counts the dead rows it could not remove as it ends,
+    /// which Postgres does from version 15 on while it tracks table statistics
+    async fn counts_dead_rows(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
-        state: &State,
-    ) -> Result<(), StoreError> {
-        let limit = Self::growth_limit(state);
-        loop {
-            let size = self.total_size(conn).await?;
-            if size <= limit {
-                return Ok(());
-            }
-            reporter.paused(&CompressBlocksPause::Growth {
-                table: self.blocks.clone(),
-                start: state.start_size,
-                size,
-                limit,
-            })?;
-            tokio::time::sleep(PAUSE_INTERVAL).await;
+    ) -> Result<bool, StoreError> {
+        let counts = is_true(
+            conn,
+            "select current_setting('server_version_num')::int >= 150000
+                    and current_setting('track_counts')::bool as res"
+                .to_string(),
+        )
+        .await?;
+        if !counts {
+            reporter.message(&format!(
+                "can not tell whether something holds back the cleanup of {}, which needs \
+                 Postgres 15 or later with track_counts on; watch its size while this runs",
+                self.blocks
+            ));
         }
+        Ok(counts)
+    }
+
+    /// If the VACUUM that just ended left more dead rows than the `rewritten`
+    /// rows we made dead since the VACUUM before, something holds back its
+    /// cleanup; say what to look for
+    async fn held_back(
+        &self,
+        conn: &mut AsyncPgConnection,
+        before: &RowStats,
+        rewritten: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let after = self.row_stats(conn).await?;
+        // Others' counts can reach the server after VACUUM counted what it
+        // left, so leave out the rows they changed since it started
+        let others = after.changed.saturating_sub(before.changed).max(0);
+        let left = after.dead.saturating_sub(others).max(0) as u64;
+        if left <= rewritten {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "VACUUM could not remove {left} dead rows from {}, more than the {rewritten} blocks \
+             we rewrote since the VACUUM before, so something holds back its cleanup: a \
+             long-running transaction (see backend_xmin in pg_stat_activity), a replication \
+             slot (pg_replication_slots), a prepared transaction (pg_prepared_xacts) or a \
+             replica with hot_standby_feedback",
+            self.blocks
+        )))
+    }
+
+    /// What the statistics say about the rows of the blocks table
+    async fn row_stats(&self, conn: &mut AsyncPgConnection) -> Result<RowStats, StoreError> {
+        let stats = sql_query(format!(
+            "select coalesce(n_tup_upd + n_tup_del, 0)::int8 as changed,
+                    coalesce(n_dead_tup, 0)::int8 as dead
+               from pg_stat_all_tables where relid = '{}'::regclass",
+            self.blocks
+        ))
+        .get_result::<RowStats>(conn)
+        .await?;
+        Ok(stats)
     }
 
     async fn wait_for_replicas(
@@ -1319,6 +1341,7 @@ impl BlocksCompressor {
         progress.new_bytes += done.new_bytes;
         progress.wal_bytes += done.wal_bytes;
         state.since_vacuum += done.old_bytes;
+        state.rows_since_vacuum += done.blocks as u64;
         Ok(done)
     }
 
@@ -1519,7 +1542,7 @@ impl BlocksCompressor {
                 .await?;
             let hashes = state.retry.clone();
             for hashes in hashes.chunks(MAX_BATCH_SIZE as usize) {
-                self.wait_until_clear(conn, reporter, state).await?;
+                self.wait_until_clear(conn, reporter).await?;
                 let batch = Batch::Hashes(hashes);
                 let done = self
                     .rewrite(conn, req.compression, reporter, &batch, state)

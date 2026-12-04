@@ -406,10 +406,15 @@ the command then ends with an error that says how many there are, and running it
 `status` shows how far the last run got, and how many blocks it left as they were.
 
 Rewriting blocks frees the space that the old blocks took up inside the table, and the command runs `VACUUM` every
-so often so that later writes reuse that space. The table therefore grows by at most about twice the amount of
-blocks rewritten between two runs of `VACUUM`, plus whatever the new blocks take up beyond the old ones, which is
-nothing when compressing and can be a lot when uncompressing; if it grows by more, the command pauses and says
-so. The files of the table do not get smaller, but the space inside them is reused for new blocks.
+so often so that later writes reuse that space. The table therefore grows by about twice the amount of blocks
+rewritten between two runs of `VACUUM`, plus whatever the new blocks take up beyond the old ones, which is little
+when compressing and can be a lot when uncompressing. After each `VACUUM`, the command checks how many dead rows
+it could not remove. More than the blocks rewritten since the `VACUUM` before means that something holds back its
+cleanup, such as a long-running transaction, a replication slot or a prepared transaction, and the table would
+keep growing; the command then stops with an error that says where to look, and running it again once that is
+resolved continues where it stopped. That check needs Postgres 15 or later; on older versions the command says
+when it starts that it can not check. The files of the table do not get smaller, but the space inside them is
+reused for new blocks.
 
 To limit the load on the database, the command limits how much WAL the server writes per second while it works,
 and pauses while replicas fall behind. That limit counts all WAL the server writes, not only the command's own.
