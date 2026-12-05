@@ -443,7 +443,7 @@ where Postgres supports `client_connection_check_interval`.
   `--jobs` to reach `--max-rate`, since each job waits for the disk while it reads and writes a batch.
 - The disk needs room for the table to grow by up to twice `--vacuum-every`, plus the batches still being written
   when that is reached: up to `--jobs` minus 1 of at most 32 MiB each. `--vacuum-every` is by default the larger of
-  1 GiB and the size of the index of the `blocks` table's TOAST table, or half again as much for blocks of a few
+  50 GB and the size of the index of the `blocks` table's TOAST table, or half again as much for blocks of a few
   KB, whose TOAST chunks leave some space unused (plus, when uncompressing, the difference between the
   uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL written until the next
   checkpoint and for any WAL that replication slots or archiving hold back.
@@ -463,8 +463,9 @@ blocks again.
 - `--compression`: how to store the blocks, see `block_compression`; `none` uncompresses compressed blocks.
   The default is `zstd:1`
 - `--max-rate`: how many MB of WAL the server may write per second at most. The default is 20
-- `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is the size of the index of
-  the TOAST table of the `blocks` table, but at least 1 GiB, since each `VACUUM` reads all of that index
+- `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is 50, or the size of the
+  index of the TOAST table of the `blocks` table if that is bigger, since each `VACUUM` reads all of that index.
+  With small blocks each `VACUUM` also reads most of the TOAST table, so lower values make the run much slower
 - `--jobs`: how many batches to write at once, each on a connection of its own. The default is 4
 
 ### EXAMPLES

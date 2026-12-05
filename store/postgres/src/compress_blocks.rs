@@ -43,9 +43,17 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_ATTEMPTS: usize = 3;
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// We run VACUUM after rewriting this many bytes of blocks at least, and no
-/// less than the size of the index of the TOAST table since VACUUM reads it all
-const MIN_VACUUM_EVERY: u64 = 1 << 30;
+/// Bytes of blocks to rewrite between runs of VACUUM, unless the TOAST index it
+/// reads is bigger. With small blocks each VACUUM visits most of the TOAST table
+/// however much was rewritten, so running it less often saves much time
+const DEFAULT_VACUUM_EVERY: u64 = 50_000_000_000;
+
+/// How many bytes of blocks to rewrite between two runs of VACUUM when the
+/// TOAST table's index takes `index` bytes and no interval was asked for
+fn default_vacuum_every(index: u64) -> u64 {
+    index.max(DEFAULT_VACUUM_EVERY)
+}
+
 /// How often our VACUUM checks whether others wait for a lock on the table,
 /// and how long they may wait before it gives way and we try again later
 const VACUUM_WATCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -81,8 +89,8 @@ pub struct CompressBlocksRequest {
     pub compression: BlockCompression,
     /// How many bytes of WAL to write per second at most
     pub max_wal_rate: u64,
-    /// Run VACUUM after rewriting this many bytes of blocks. By default, the
-    /// size of the index of the TOAST table, but at least 1 GiB
+    /// Run VACUUM after rewriting this many bytes of blocks. By default 50 GB,
+    /// or the size of the index of the TOAST table if that is bigger
     pub vacuum_every: Option<u64>,
     /// How many batches to write at once, each on a connection of its own
     pub jobs: usize,
@@ -962,7 +970,7 @@ impl BlocksCompressor {
             ),
         )
         .await?;
-        Ok((index.unwrap_or(0) as u64).max(MIN_VACUUM_EVERY))
+        Ok(default_vacuum_every(index.unwrap_or(0) as u64))
     }
 
     async fn vacuum_if_due(
@@ -1351,7 +1359,7 @@ impl BlocksCompressor {
         Ok(Some(State {
             progress,
             retry: row.retry,
-            vacuum_every: MIN_VACUUM_EVERY,
+            vacuum_every: DEFAULT_VACUUM_EVERY,
             since_vacuum: 0,
             rows_since_vacuum: 0,
             counts_dead_rows: false,
@@ -2146,6 +2154,13 @@ impl BlocksCompressor {
 mod tests {
     use super::*;
     use json::json;
+
+    #[test]
+    fn vacuum_every_is_50_gb_unless_the_toast_index_is_bigger() {
+        assert_eq!(default_vacuum_every(0), 50_000_000_000);
+        assert_eq!(default_vacuum_every(6_400_000_000), 50_000_000_000);
+        assert_eq!(default_vacuum_every(80_000_000_000), 80_000_000_000);
+    }
 
     fn row(data: json::Value, data_zstd: Option<Vec<u8>>) -> BlockRow {
         BlockRow {
