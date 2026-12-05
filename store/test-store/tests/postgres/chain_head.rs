@@ -3703,6 +3703,11 @@ fn shrink_stops_once_moved_blocks_no_longer_fit() {
             return;
         }
         reset_compress_blocks(&store, &nsp).await;
+        // pglz leaves these blocks just over 1 TOAST chunk, while lz4, which
+        // Postgres 19 uses by default, fits each in 1
+        let compression =
+            |method| format!("alter table {nsp}.blocks alter column data set compression {method}");
+        execute(&store, compression("pglz")).await;
 
         // Blocks of about 2 KB fill only 3 quarters of each TOAST page, so once
         // VACUUM FULL packs them the table is as small as it gets, yet not
@@ -3720,6 +3725,7 @@ fn shrink_stops_once_moved_blocks_no_longer_fit() {
         let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
         let after = toast_size(&store, &nsp).await;
         reset_compress_blocks(&store, &nsp).await;
+        execute(&store, compression("default")).await;
 
         // It stops after its first batch of 10 blocks, which each take up
         // less than a page
