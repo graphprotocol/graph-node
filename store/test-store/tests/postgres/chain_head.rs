@@ -3893,9 +3893,11 @@ fn shrink_counts_the_wal_of_its_first_vacuum() {
         }
         reset_compress_blocks(&store, &nsp).await;
 
-        // Deleting the last blocks leaves all the work to the first VACUUM
-        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        // Packing the table first puts the blocks we add behind everything
+        // else, in the order we add them, so deleting the last ones leaves all
+        // the work to the first VACUUM
         execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
         execute(
             &store,
             format!("delete from {nsp}.blocks where number >= 200"),
