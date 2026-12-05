@@ -3902,7 +3902,8 @@ fn shrink_counts_the_wal_of_its_first_vacuum() {
         )
         .await;
         let lsn = async || {
-            let query = "select pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8::text as name";
+            let query =
+                "select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::int8::text as name";
             names(&store, query.to_string()).await[0]
                 .parse::<u64>()
                 .unwrap()
