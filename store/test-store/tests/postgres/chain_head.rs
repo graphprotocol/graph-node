@@ -766,6 +766,7 @@ fn compress_request(compression: BlockCompression) -> CompressBlocksRequest {
         compression,
         max_wal_rate: 1_000_000_000_000,
         vacuum_every: None,
+        max_wal_backlog: 1_000_000_000_000,
         jobs: 1,
     }
 }
@@ -2953,7 +2954,7 @@ fn blocks_that_nodes_add_do_not_stop_the_run() {
 }
 
 #[test]
-fn stop_when_vacuum_can_not_clean_up() {
+fn pause_before_vacuum_runs_in_vain() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
         use diesel_async::SimpleAsyncConnection as _;
@@ -2962,11 +2963,11 @@ fn stop_when_vacuum_can_not_clean_up() {
             return;
         };
         reset_compress_blocks(&store, &nsp).await;
-        // Enough blocks for many runs of VACUUM
-        add_blocks(&store, &nsp, 100, 2_000, 16_000).await;
+        // Enough blocks for several runs of VACUUM
+        add_blocks(&store, &nsp, 100, 1_000, 16_000).await;
 
-        // An old snapshot keeps VACUUM from removing the rows we rewrite.
-        // Like graphman, let the run carry on after pauses
+        // An old snapshot keeps VACUUM from removing the rows we rewrite, so
+        // the run pauses for it rather than run VACUUM in vain
         let mut holder = store.get_conn_for_test().await.unwrap();
         holder
             .batch_execute("begin isolation level repeatable read; select 1")
@@ -2976,32 +2977,386 @@ fn stop_when_vacuum_can_not_clean_up() {
             vacuum_every: Some(64 * 1024),
             ..compress_request(BlockCompression::Zstd(1))
         };
-        let mut reporter = TestReporter {
-            allow_pauses: true,
-            ..Default::default()
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        holder.batch_execute("commit").await.unwrap();
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("can not clean up"), "{err}");
+    })
+}
+
+#[test]
+fn say_how_to_see_the_sessions_that_hold_back_cleanup() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // The run's user owns the table, but may not see all about the
+        // session of another user that holds on to an old snapshot
+        let role = "compress_blocks_no_stats";
+        let owner = names(
+            &store,
+            format!(
+                "select tableowner::text as name from pg_tables
+                  where schemaname = '{nsp}' and tablename = 'blocks'"
+            ),
+        )
+        .await
+        .remove(0);
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role} nosuperuser")).await;
+        for stmt in [
+            format!("grant usage on schema {nsp} to {role}"),
+            format!(
+                "grant select, insert, update, delete on public.compress_blocks_progress to {role}"
+            ),
+            format!("alter table {nsp}.blocks owner to {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(
+                "begin isolation level repeatable read;
+                 set local application_name = 'compress-test-holder';
+                 select 1",
+            )
+            .await
+            .unwrap();
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let hidden = store
+            .compress_blocks_as_for_tests(role, &req, &mut TestReporter::default())
+            .await;
+
+        // With pg_read_all_stats it sees everything
+        reset_compress_blocks(&store, &nsp).await;
+        execute(&store, format!("grant pg_read_all_stats to {role}")).await;
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::None)
+        };
+        let shown = store
+            .compress_blocks_as_for_tests(role, &req, &mut TestReporter::default())
+            .await;
+        holder.batch_execute("commit").await.unwrap();
+        execute(&store, format!("alter table {nsp}.blocks owner to {owner}")).await;
+        execute(&store, format!("drop owned by {role}")).await;
+        execute(&store, format!("drop role {role}")).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let hidden = hidden.unwrap_err().to_string();
+        assert!(
+            hidden.contains("application compress-test-holder, state ?"),
+            "{hidden}"
+        );
+        assert!(
+            hidden.contains(&format!("grant pg_read_all_stats to {role}")),
+            "{hidden}"
+        );
+        let shown = shown.unwrap_err().to_string();
+        assert!(shown.contains("state idle in transaction"), "{shown}");
+        assert!(!shown.contains("pg_read_all_stats"), "{shown}");
+    })
+}
+
+#[test]
+fn pause_while_cleanup_is_held_back() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // A transaction holds on to a snapshot from before our writes
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(
+                "begin isolation level repeatable read;
+                 set local application_name = 'compress-test-holder';
+                 select 1",
+            )
+            .await
+            .unwrap();
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        holder.batch_execute("commit").await.unwrap();
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("can not clean up"), "{err}");
+        assert!(err.contains("application compress-test-holder"), "{err}");
+        assert!(err.contains("state idle in transaction"), "{err}");
+
+        // Once it is gone, the run finishes
+        compress_blocks(&store, BlockCompression::Zstd(1))
+            .await
+            .unwrap();
+        assert!(raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn vacuum_elsewhere_does_not_hold_back_cleanup() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // A slow manual VACUUM of another table has a snapshot from before
+        // our writes, but VACUUM never holds back what other VACUUMs remove
+        for stmt in [
+            "drop table if exists public.compress_test_slow",
+            "create table public.compress_test_slow as
+               select n, repeat('x', 1000) as pad from generate_series(1, 4000) n",
+            "delete from public.compress_test_slow where n % 2 = 0",
+        ] {
+            execute(&store, stmt.to_string()).await;
+        }
+        let slow = tokio::spawn({
+            let store = store.cheap_clone();
+            async move {
+                let mut conn = store.get_conn_for_test().await.unwrap();
+                conn.batch_execute("set vacuum_cost_delay = 100; set vacuum_cost_limit = 1")
+                    .await
+                    .unwrap();
+                conn.batch_execute("vacuum public.compress_test_slow").await
+            }
+        });
+        let vacuuming = "select v.pid::text as name from pg_stat_progress_vacuum v
+                          where v.relid = 'public.compress_test_slow'::regclass"
+            .to_string();
+        let start = Instant::now();
+        while names(&store, vacuuming.clone()).await.is_empty() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "VACUUM did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        let still_vacuuming = !names(&store, vacuuming.clone()).await.is_empty();
+        execute(
+            &store,
+            "select pg_cancel_backend(pid) from pg_stat_progress_vacuum
+              where relid = 'public.compress_test_slow'::regclass"
+                .to_string(),
+        )
+        .await;
+        let _ = slow.await.unwrap();
+        execute(&store, "drop table public.compress_test_slow".to_string()).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(still_vacuuming, "the other VACUUM ended too soon to tell");
+        res.unwrap();
+    })
+}
+
+#[test]
+fn stop_vacuum_when_a_slot_holds_wal() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        let mut holder = block_vacuum(&store, &nsp).await;
+
+        // While our VACUUM waits for the lock, a slot that nobody reads
+        // starts to keep WAL
+        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reporter = TestReporter::with_hook({
+            let (store, created) = (store.cheap_clone(), created.clone());
+            move |step| {
+                let (store, created) = (store.cheap_clone(), created.clone());
+                async move {
+                    if step == CompressBlocksStep::VacuumRunning
+                        && !created.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        execute(
+                            &store,
+                            "select pg_create_physical_replication_slot('compress_blocks_vacuum_test', true)"
+                                .to_string(),
+                        )
+                        .await;
+                        execute(
+                            &store,
+                            "select pg_logical_emit_message(false, 'compress-test', 'x')".to_string(),
+                        )
+                        .await;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            max_wal_backlog: 1,
+            ..compress_request(BlockCompression::Zstd(1))
         };
         let res = tokio::time::timeout(
-            Duration::from_secs(120),
+            Duration::from_secs(15),
             store.compress_blocks(&req, &mut reporter),
         )
         .await;
-        holder.batch_execute("commit").await.unwrap();
-        let stopped_at = count_compressed(&store, &nsp).await;
 
-        // Once the snapshot is gone, running again continues where the
-        // first run stopped
-        let rerun = store
-            .compress_blocks(&req, &mut TestReporter::default())
+        let running = wait_for_vacuum_to_stop(&store, Duration::ZERO).await;
+        holder.batch_execute("rollback").await.unwrap();
+        if std::sync::atomic::AtomicBool::load(&created, std::sync::atomic::Ordering::SeqCst) {
+            execute(
+                &store,
+                "select pg_drop_replication_slot('compress_blocks_vacuum_test')".to_string(),
+            )
             .await;
-        let compressed = count_compressed(&store, &nsp).await;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        let err = res
+            .expect("VACUUM did not stop for the WAL the slot holds")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("replication slot compress_blocks_vacuum_test holds"),
+            "{err}"
+        );
+        assert_eq!(Vec::<String>::new(), running);
+    })
+}
+
+#[test]
+fn pause_while_a_slot_holds_wal() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
         reset_compress_blocks(&store, &nsp).await;
 
-        let err = res.expect("the run did not stop").unwrap_err().to_string();
-        assert!(err.contains("holds back"), "{err}");
-        assert!(err.contains("running the command again"), "{err}");
-        assert!(0 < stopped_at && stopped_at < 2_003, "{stopped_at}");
-        assert_eq!(2_003 - stopped_at, rerun.unwrap().blocks);
-        assert_eq!(2_003, compressed);
+        // A slot that nobody reads keeps all WAL from now on
+        execute(
+            &store,
+            "select pg_create_physical_replication_slot('compress_blocks_test', true)".to_string(),
+        )
+        .await;
+        execute(
+            &store,
+            format!("update {nsp}.blocks set number = number where number = 0"),
+        )
+        .await;
+        let req = CompressBlocksRequest {
+            max_wal_backlog: 1,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        execute(
+            &store,
+            "select pg_drop_replication_slot('compress_blocks_test')".to_string(),
+        )
+        .await;
+
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("replication slot compress_blocks_test holds"),
+            "{err}"
+        );
+        assert!(!raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn stop_handing_out_batches_once_a_slot_holds_wal() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 400, 1_000).await;
+
+        // A slot that nobody reads appears while the first 2 batches are written
+        let node = store.cheap_clone();
+        let mut created = false;
+        let mut reporter = TestReporter::with_hook(move |step| {
+            let now = !created && matches!(step, CompressBlocksStep::Read { .. });
+            created |= now;
+            let node = node.cheap_clone();
+            async move {
+                if now {
+                    let slot =
+                        "select pg_create_physical_replication_slot('compress_blocks_test', true)";
+                    execute(&node, slot.to_string()).await;
+                }
+                Ok(())
+            }
+            .boxed()
+        });
+        let req = CompressBlocksRequest {
+            jobs: 2,
+            max_wal_backlog: 1,
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let res = store.compress_blocks(&req, &mut reporter).await;
+        let later = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where number >= 200 and data ? '__zstd'"
+            ),
+        )
+        .await
+        .len();
+        execute(
+            &store,
+            "select pg_drop_replication_slot('compress_blocks_test')".to_string(),
+        )
+        .await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("replication slot compress_blocks_test holds"),
+            "{err}"
+        );
+        assert_eq!(0, later, "batches were handed out while the slot held WAL");
     })
 }
 

@@ -434,6 +434,17 @@ does not answer, or Ctrl-C is pressed again, the command stops at once and close
 dies without cancelling what its connections were doing, the server stops that within a few seconds on systems
 where Postgres supports `client_connection_check_interval`.
 
+The command also pauses, saying why, while a replication slot or the WAL archiver holds back more than
+`--max-wal-backlog` of WAL, while the archiver fails or reports no file it archived, which leaves how far
+behind it is unknown, and while a session, replication slot or prepared transaction older than its latest
+writes keeps `VACUUM` from removing old rows; it names what holds them back, and ignores other `VACUUM`s,
+which hold nothing back. Its `VACUUM` stops, too, when slots or the archiver hold back more than
+`--max-wal-backlog` while it runs, and tries again once they have caught up. It needs to see how far replicas
+are behind, which a user who is not a superuser can only do with the `pg_read_all_stats` or `pg_monitor`
+role, and refuses to start without it when there are replicas. Without that role it can not see the state of
+another user's session that holds back `VACUUM` or when its transaction started either, shows those as `?` and
+says so.
+
 ### COSTS
 
 - Rewriting blocks writes much more WAL than the compressed blocks take up: about 1.6 times the old size of the
@@ -446,7 +457,7 @@ where Postgres supports `client_connection_check_interval`.
   50 GB and the size of the index of the `blocks` table's TOAST table, or half again as much for blocks of a few
   KB, whose TOAST chunks leave some space unused (plus, when uncompressing, the difference between the
   uncompressed and compressed size of the blocks), and `pg_wal` room for the WAL written until the next
-  checkpoint and for any WAL that replication slots or archiving hold back.
+  checkpoint plus up to `--max-wal-backlog` that replication slots or archiving hold back.
 - Filesystem snapshots and incremental backups keep the old blocks, so the space on their disks is only freed
   once they expire.
 
@@ -466,6 +477,8 @@ blocks again.
 - `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is 50, or the size of the
   index of the TOAST table of the `blocks` table if that is bigger, since each `VACUUM` reads all of that index.
   With small blocks each `VACUUM` also reads most of the TOAST table, so lower values make the run much slower
+- `--max-wal-backlog`: pause while a replication slot or the WAL archiver holds back more than this many GB of
+  WAL. The default is 8
 - `--jobs`: how many batches to write at once, each on a connection of its own. The default is 4
 
 ### EXAMPLES
