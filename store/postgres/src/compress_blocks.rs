@@ -92,6 +92,9 @@ pub struct CompressBlocksRequest {
     /// Run VACUUM after rewriting this many bytes of blocks. By default 50 GB,
     /// or the size of the index of the TOAST table if that is bigger
     pub vacuum_every: Option<u64>,
+    /// Pause while a replication slot or the WAL archiver holds back more
+    /// than this many bytes of WAL
+    pub max_wal_backlog: u64,
     /// How many batches to write at once, each on a connection of its own
     pub jobs: usize,
 }
@@ -148,6 +151,16 @@ pub enum CompressBlocksPause {
     VacuumGaveWay { table: String, waiters: Vec<String> },
     /// Adding the column for compressed blocks failed with `error`
     NoColumn { table: String, error: String },
+    /// Replication slots or the WAL archiver hold back too much WAL
+    WalBacklog(Vec<String>),
+    /// VACUUM could not clean up after us because of these sessions, slots,
+    /// or prepared transactions
+    CleanupHeldBack {
+        table: String,
+        holders: Vec<String>,
+        /// The role we run as, if it may not see all about some holders
+        hidden_from: Option<String>,
+    },
 }
 
 impl fmt::Display for CompressBlocksPause {
@@ -169,6 +182,31 @@ impl fmt::Display for CompressBlocksPause {
                 "could not add the column {ZSTD} to {table}: {error}; trying again in {}s",
                 PAUSE_INTERVAL.as_secs()
             ),
+            CompressBlocksPause::WalBacklog(holders) => write!(
+                f,
+                "too much WAL is waiting: {}; waiting for it to go down",
+                holders.join(", ")
+            ),
+            CompressBlocksPause::CleanupHeldBack {
+                table,
+                holders,
+                hidden_from,
+            } => {
+                write!(
+                    f,
+                    "VACUUM can not clean up {table} after us since these are older than \
+                     our writes: {}; waiting for them to finish",
+                    holders.join(", ")
+                )?;
+                if let Some(role) = hidden_from {
+                    write!(
+                        f,
+                        ". {role} may not see the details shown as ?; grant \
+                         pg_read_all_stats to {role} to show them"
+                    )?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -365,6 +403,84 @@ async fn number(conn: &mut AsyncPgConnection, query: String) -> Result<Option<i6
     Ok(sql_query(query).get_result::<Number>(conn).await?.number)
 }
 
+/// Return the LSN at which the WAL file `name` ends. Its name holds the
+/// timeline, the high 32 bits of the LSN, and the segment within those, in 3
+/// groups of 8 hex digits, maybe followed by a suffix like `.partial`
+fn wal_file_end(name: &str, segment_size: u64) -> Option<u64> {
+    let name = name.get(..24)?;
+    if segment_size == 0 || !name.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let high = u64::from_str_radix(&name[8..16], 16).ok()?;
+    let segment = u64::from_str_radix(&name[16..24], 16).ok()?;
+    if segment >= (1 << 32) / segment_size {
+        return None;
+    }
+    Some((high << 32) + (segment + 1) * segment_size)
+}
+
+/// Why our VACUUM gave way
+enum GaveWay {
+    /// These sessions waited for a lock on the table
+    Waiters(Vec<String>),
+    /// Replication slots or the WAL archiver hold back too much WAL
+    WalBacklog(Vec<String>),
+}
+
+/// What the WAL archiver reports
+#[derive(QueryableByName)]
+struct Archiver {
+    #[diesel(sql_type = Bool)]
+    archiving: bool,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_archived_wal: Option<String>,
+    #[diesel(sql_type = Bool)]
+    failing: bool,
+    #[diesel(sql_type = Nullable<Text>)]
+    last_failed_wal: Option<String>,
+    /// The current WAL position
+    #[diesel(sql_type = BigInt)]
+    lsn: i64,
+    #[diesel(sql_type = BigInt)]
+    segment_size: i64,
+}
+
+impl Archiver {
+    /// Why the archiver holds back more than `max_backlog` bytes of WAL
+    fn holders(&self, max_backlog: u64) -> Vec<String> {
+        let mut holders = Vec::new();
+        if !self.archiving {
+            return holders;
+        }
+        if self.failing {
+            holders.push(format!(
+                "the WAL archiver fails to archive {}",
+                self.last_failed_wal.as_deref().unwrap_or("WAL")
+            ));
+        }
+        let archived = self
+            .last_archived_wal
+            .as_deref()
+            .and_then(|name| wal_file_end(name, self.segment_size as u64));
+        match archived {
+            Some(archived) => {
+                let behind = (self.lsn as u64).saturating_sub(archived);
+                if behind > max_backlog {
+                    holders.push(format!("the WAL archiver is {} MB behind", behind / MB));
+                }
+            }
+            // Until the archiver reports a WAL file it archived, for example
+            // after its stats were reset, it might be any distance behind
+            None => holders.push(format!(
+                "we can not tell how far behind the WAL archiver is since it reports no WAL file it \
+                 archived (last archived: {}); it does once it archives the next one",
+                self.last_archived_wal.as_deref().unwrap_or("none")
+            )),
+        }
+        holders
+    }
+}
+
 /// How much to do at once, and how long to pause so that the server writes
 /// no more WAL than we allow
 struct Pace {
@@ -431,6 +547,8 @@ struct Done {
     retry: Vec<Vec<u8>>,
     /// How many blocks we could not convert
     failed: usize,
+    /// The transaction that wrote the blocks
+    xid: Option<String>,
     /// How long the batch took
     elapsed: Duration,
 }
@@ -545,6 +663,10 @@ struct State {
     rows_since_vacuum: u64,
     /// Whether the server counts the dead rows VACUUM leaves behind as it ends
     counts_dead_rows: bool,
+    /// The transaction of our first write since the last VACUUM
+    first_write: Option<String>,
+    /// Pause while slots or the WAL archiver hold back more WAL than this
+    max_wal_backlog: u64,
 }
 
 impl State {
@@ -556,6 +678,24 @@ impl State {
         progress.new_bytes += done.new_bytes;
         self.since_vacuum += done.old_bytes;
         self.rows_since_vacuum += done.blocks as u64;
+        // Workers finish in any order, so keep the oldest of their transactions
+        if let Some(xid) = &done.xid
+            && self
+                .first_write
+                .as_deref()
+                .is_none_or(|first| xid_precedes(xid, first))
+        {
+            self.first_write = Some(xid.clone());
+        }
+    }
+}
+
+/// Whether the transaction `a` started before `b`, comparing their ids the way
+/// Postgres does, which allows for ids wrapping around
+fn xid_precedes(a: &str, b: &str) -> bool {
+    match (a.parse::<u32>(), b.parse::<u32>()) {
+        (Ok(a), Ok(b)) => (a.wrapping_sub(b) as i32) < 0,
+        _ => false,
     }
 }
 
@@ -851,6 +991,7 @@ impl BlocksCompressor {
         let mut state = self.start(conn, req.compression, reporter).await?;
         state.vacuum_every = self.vacuum_every(conn, req).await?;
         state.counts_dead_rows = self.counts_dead_rows(conn, reporter).await?;
+        state.max_wal_backlog = req.max_wal_backlog;
         let mut pace = Pace::new(req.max_wal_rate);
         if state.progress.next_block <= state.progress.last_block {
             self.rewrite_all(conn, req, reporter, &mut state, &mut pace)
@@ -1008,6 +1149,7 @@ impl BlocksCompressor {
         truncate: bool,
     ) -> Result<Option<String>, StoreError> {
         loop {
+            self.wait_for_cleanup(conn, reporter, state).await?;
             reporter.reached(CompressBlocksStep::Vacuum).await?;
             let before = if state.counts_dead_rows {
                 // Count the rows we made dead before VACUUM counts what it left
@@ -1020,8 +1162,10 @@ impl BlocksCompressor {
             };
 
             let start = Instant::now();
-            let waiters = self.try_vacuum(conn, reporter, truncate).await?;
-            if waiters.is_empty() {
+            let gave_way = self
+                .try_vacuum(conn, reporter, truncate, state.max_wal_backlog)
+                .await?;
+            let Some(gave_way) = gave_way else {
                 reporter.message(&format!(
                     "ran VACUUM on {} in {}s",
                     self.blocks,
@@ -1039,32 +1183,44 @@ impl BlocksCompressor {
                 if held.is_none() {
                     state.since_vacuum = 0;
                     state.rows_since_vacuum = 0;
+                    state.first_write = None;
                 }
                 self.save_since_vacuum(conn, state).await?;
                 self.pause_for_wal(conn, pace, state).await?;
                 return Ok(held);
-            }
+            };
 
-            reporter.paused(&CompressBlocksPause::VacuumGaveWay {
-                table: self.blocks.clone(),
-                waiters,
-            })?;
-            while !self.lock_waiters(conn, 0).await?.is_empty() {
-                tokio::time::sleep(VACUUM_WATCH_INTERVAL).await;
+            match gave_way {
+                GaveWay::Waiters(waiters) => {
+                    reporter.paused(&CompressBlocksPause::VacuumGaveWay {
+                        table: self.blocks.clone(),
+                        waiters,
+                    })?;
+                    while !self.lock_waiters(conn, 0).await?.is_empty() {
+                        tokio::time::sleep(VACUUM_WATCH_INTERVAL).await;
+                    }
+                    tokio::time::sleep(VACUUM_RETRY_INTERVAL).await;
+                }
+                GaveWay::WalBacklog(holders) => {
+                    reporter.paused(&CompressBlocksPause::WalBacklog(holders))?;
+                    tokio::time::sleep(PAUSE_INTERVAL).await;
+                    self.wait_for_wal(conn, reporter, state.max_wal_backlog)
+                        .await?;
+                }
             }
-            tokio::time::sleep(VACUUM_RETRY_INTERVAL).await;
         }
     }
 
-    /// Run VACUUM and cancel it once anybody waited `MAX_LOCK_WAIT` for a lock
-    /// on the table; return who waited. Its connection leaves the pool, so a
-    /// VACUUM we stop watching never holds up whoever gets that connection next
+    /// Run VACUUM, cancelling it once anybody waited `MAX_LOCK_WAIT` for a lock or
+    /// slots or the archiver hold more than `max_wal_backlog` of WAL; return why.
+    /// Its connection leaves the pool, so a stopped VACUUM never holds it up later
     async fn try_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
         truncate: bool,
-    ) -> Result<Vec<String>, StoreError> {
+        max_wal_backlog: u64,
+    ) -> Result<Option<GaveWay>, StoreError> {
         let mut vacuum_conn = self.pool.get_permitted().await?.detach();
         let pid = sql_query("select pg_backend_pid()::int8 as number")
             .get_result::<Number>(&mut vacuum_conn)
@@ -1100,7 +1256,7 @@ impl BlocksCompressor {
         /// How watching our VACUUM ended
         enum Watched {
             Finished(Result<(), diesel::result::Error>),
-            GiveWay(Vec<String>),
+            GiveWay(GaveWay),
             Failed(StoreError),
         }
 
@@ -1112,23 +1268,30 @@ impl BlocksCompressor {
             tokio::select! {
                 res = &mut vacuum => break Watched::Finished(res),
                 _ = tokio::time::sleep(VACUUM_WATCH_INTERVAL) => {
-                    match self.watch_vacuum(conn, reporter, pid, &mut waiting_since).await {
+                    let watch = self.watch_vacuum(
+                        conn,
+                        reporter,
+                        pid,
+                        &mut waiting_since,
+                        max_wal_backlog,
+                    );
+                    match watch.await {
                         Ok(None) => {}
-                        Ok(Some(waiters)) => break Watched::GiveWay(waiters),
+                        Ok(Some(gave_way)) => break Watched::GiveWay(gave_way),
                         Err(e) => break Watched::Failed(e),
                     }
                 }
             }
         };
         let res = match watched {
-            Watched::Finished(res) => res.map(|()| Vec::new()).map_err(StoreError::from),
-            Watched::GiveWay(waiters) => {
+            Watched::Finished(res) => res.map(|()| None).map_err(StoreError::from),
+            Watched::GiveWay(gave_way) => {
                 let cancelled = self.cancel_vacuum(conn, pid).await;
                 let ended = tokio::time::timeout(CANCEL_WAIT, &mut vacuum).await;
                 match (cancelled, ended) {
                     // Our VACUUM finished before the cancel reached it
-                    (Ok(()), Ok(Ok(()))) => Ok(Vec::new()),
-                    (Ok(()), Ok(Err(_))) => Ok(waiters),
+                    (Ok(()), Ok(Ok(()))) => Ok(None),
+                    (Ok(()), Ok(Err(_))) => Ok(Some(gave_way)),
                     (Err(e), _) => Err(e),
                     (Ok(()), Err(_)) => Err(anyhow!(
                         "our VACUUM did not stop within {}s of cancelling it",
@@ -1159,14 +1322,15 @@ impl BlocksCompressor {
     }
 
     /// Check whether our VACUUM, running as `pid`, needs to give way, and
-    /// return who waited for it if it does
+    /// return why if it does
     async fn watch_vacuum(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
         pid: i32,
         waiting_since: &mut HashMap<i32, Instant>,
-    ) -> Result<Option<Vec<String>>, StoreError> {
+        max_wal_backlog: u64,
+    ) -> Result<Option<GaveWay>, StoreError> {
         reporter.reached(CompressBlocksStep::VacuumRunning).await?;
         let waiters = self.lock_waiters(conn, pid).await?;
         let now = Instant::now();
@@ -1176,7 +1340,12 @@ impl BlocksCompressor {
             let since = *waiting_since.entry(waiter.pid).or_insert(now);
             waited |= now.duration_since(since) >= MAX_LOCK_WAIT;
         }
-        Ok(waited.then(|| waiters.into_iter().map(|w| w.what).collect()))
+        if waited {
+            let waiters = waiters.into_iter().map(|w| w.what).collect();
+            return Ok(Some(GaveWay::Waiters(waiters)));
+        }
+        let holders = self.wal_backlog(conn, max_wal_backlog).await?;
+        Ok((!holders.is_empty()).then_some(GaveWay::WalBacklog(holders)))
     }
 
     /// The sessions other than `vacuum_pid` that wait for a lock on the
@@ -1383,6 +1552,8 @@ impl BlocksCompressor {
             since_vacuum: row.since_vacuum as u64,
             rows_since_vacuum: row.rows_since_vacuum as u64,
             counts_dead_rows: false,
+            first_write: None,
+            max_wal_backlog: u64::MAX,
         }))
     }
 
@@ -1404,8 +1575,11 @@ impl BlocksCompressor {
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
+        state: &State,
     ) -> Result<(), StoreError> {
-        self.wait_for_replicas(conn, reporter).await
+        self.wait_for_replicas(conn, reporter).await?;
+        self.wait_for_wal(conn, reporter, state.max_wal_backlog)
+            .await
     }
 
     /// Whether VACUUM counts the dead rows it could not remove as it ends,
@@ -1472,11 +1646,179 @@ impl BlocksCompressor {
         Ok(stats)
     }
 
+    /// Wait while replication slots or the WAL archiver hold back more than
+    /// `max_backlog` bytes of WAL, or the archiver fails
+    async fn wait_for_wal(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        max_backlog: u64,
+    ) -> Result<(), StoreError> {
+        loop {
+            let holders = self.wal_backlog(conn, max_backlog).await?;
+            if holders.is_empty() {
+                return Ok(());
+            }
+            reporter.paused(&CompressBlocksPause::WalBacklog(holders))?;
+            tokio::time::sleep(PAUSE_INTERVAL).await;
+        }
+    }
+
+    async fn wal_backlog(
+        &self,
+        conn: &mut AsyncPgConnection,
+        max_backlog: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        #[derive(QueryableByName)]
+        struct Slot {
+            #[diesel(sql_type = Text)]
+            name: String,
+            #[diesel(sql_type = BigInt)]
+            bytes: i64,
+        }
+
+        let max_backlog = max_backlog.min(i64::MAX as u64) as i64;
+        let mut holders: Vec<_> = sql_query(
+            "select slot_name::text as name,
+                    pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::int8 as bytes
+               from pg_replication_slots
+              where restart_lsn is not null
+                and pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) > $1
+              order by 2 desc",
+        )
+        .bind::<BigInt, _>(max_backlog)
+        .load::<Slot>(conn)
+        .await?
+        .into_iter()
+        .map(|slot| {
+            format!(
+                "replication slot {} holds {} MB of WAL",
+                slot.name,
+                slot.bytes as u64 / MB
+            )
+        })
+        .collect();
+
+        let archiver: Archiver = sql_query(
+            "select current_setting('archive_mode') <> 'off' as archiving,
+                    last_archived_wal, last_failed_wal,
+                    coalesce(last_failed_time > coalesce(last_archived_time, '-infinity'), false)
+                      as failing,
+                    pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8 as lsn,
+                    pg_size_bytes(current_setting('wal_segment_size'))::int8 as segment_size
+               from pg_stat_archiver",
+        )
+        .get_result(conn)
+        .await?;
+        holders.extend(archiver.holders(max_backlog as u64));
+        Ok(holders)
+    }
+
+    /// Wait until VACUUM can clean up after our writes since the last VACUUM,
+    /// which it can only do once nothing that started before them still needs
+    /// the rows they replaced
+    async fn wait_for_cleanup(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &State,
+    ) -> Result<(), StoreError> {
+        let Some(xid) = &state.first_write else {
+            return Ok(());
+        };
+        loop {
+            let (holders, hidden_from) = self.cleanup_holders(conn, xid).await?;
+            if holders.is_empty() {
+                return Ok(());
+            }
+            reporter.paused(&CompressBlocksPause::CleanupHeldBack {
+                table: self.blocks.clone(),
+                holders,
+                hidden_from,
+            })?;
+            tokio::time::sleep(PAUSE_INTERVAL).await;
+        }
+    }
+
+    /// What keeps VACUUM from cleaning up after the transaction `xid`, other than our
+    /// sessions, VACUUMs, which hold nothing back, and autovacuum, whose ANALYZE is
+    /// short; and the role we run as, if it may not see all about those sessions
+    async fn cleanup_holders(
+        &self,
+        conn: &mut AsyncPgConnection,
+        xid: &str,
+    ) -> Result<(Vec<String>, Option<String>), StoreError> {
+        #[derive(QueryableByName)]
+        struct Holder {
+            #[diesel(sql_type = Text)]
+            what: String,
+            #[diesel(sql_type = Nullable<Text>)]
+            hidden_from: Option<String>,
+        }
+
+        let workers: Vec<i32> = self.worker_sessions().iter().map(|s| s.pid).collect();
+        // Every user can see `backend_xmin`, `usesysid` and the progress of a
+        // VACUUM, but not the type of a backend whose stats they may not see. The
+        // catalog horizon of logical slots does not matter for the blocks table
+        let holders = sql_query(
+            "with ours as (select age($1::xid) as age),
+                  db as (select oid from pg_database where datname = current_database())
+             select format('session %s (user %s, application %s, state %s, \
+                            transaction started %s)',
+                           a.pid, coalesce(a.usename::text, '?'),
+                           coalesce(a.application_name, '?'), coalesce(a.state, '?'),
+                           coalesce(a.xact_start::text, '?')) as what,
+                    case when not (pg_has_role(a.usesysid, 'USAGE')
+                                   or pg_has_role('pg_read_all_stats', 'USAGE'))
+                         then quote_ident(current_user) end as hidden_from
+               from pg_stat_activity a, ours
+              where a.pid <> pg_backend_pid() and a.pid <> $2 and a.pid <> all($3)
+                and (a.datid = (select oid from db) or a.datid is null)
+                and a.pid not in (select pid from pg_stat_progress_vacuum)
+                and a.usesysid is not null
+                and greatest(age(a.backend_xmin), age(a.backend_xid)) >= ours.age
+             union all
+             select format('replication slot %s', s.slot_name), null
+               from pg_replication_slots s, ours
+              where age(s.xmin) >= ours.age
+             union all
+             select format('prepared transaction %s (owner %s, prepared %s)',
+                           p.gid, p.owner, p.prepared), null
+               from pg_prepared_xacts p, ours
+              where p.database = current_database() and age(p.transaction) >= ours.age",
+        )
+        .bind::<Text, _>(xid)
+        .bind::<Integer, _>(AtomicI32::load(&self.vacuum_pid, Ordering::SeqCst))
+        .bind::<Array<Integer>, _>(workers)
+        .load::<Holder>(conn)
+        .await?;
+        let hidden_from = holders.iter().find_map(|holder| holder.hidden_from.clone());
+        Ok((
+            holders.into_iter().map(|holder| holder.what).collect(),
+            hidden_from,
+        ))
+    }
+
     async fn wait_for_replicas(
         &self,
         conn: &mut AsyncPgConnection,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<(), StoreError> {
+        // Without the privilege to see them, the lag of replicas reads as 0
+        let hidden = number(
+            conn,
+            "select count(*)::int8 as number from pg_stat_replication where state is null"
+                .to_string(),
+        )
+        .await?;
+        if hidden.unwrap_or(0) > 0 {
+            let user = text(conn, "select current_user::text as res".to_string()).await?;
+            return Err(anyhow!(
+                "can not see whether replicas keep up since {user} may not see their state; \
+                 grant pg_read_all_stats or pg_monitor to {user}"
+            )
+            .into());
+        }
         let mut lag = catalog::replication_lag(conn).await?;
         if lag > copy::MAX_REPLICATION_LAG {
             while lag > copy::ACCEPTABLE_REPLICATION_LAG {
@@ -1578,16 +1920,18 @@ impl BlocksCompressor {
         let mut workers = Vec::with_capacity(jobs);
         for _ in 0..jobs {
             let mut worker = CloseOnDrop(Some(self.pool.get_permitted().await?));
-            worker.get().batch_execute(&setup).await?;
-            if let Err(e) = worker.get().batch_execute(&check).await {
-                check_failed = Some(e);
-            }
+            // Look before switching roles, since a role may not see when a session
+            // of the user it switched from started
             let session = sql_query(
                 "select pid, (extract(epoch from backend_start) * 1000000)::int8 as started
                    from pg_stat_activity where pid = pg_backend_pid()",
             )
             .get_result::<Session>(worker.get())
             .await?;
+            worker.get().batch_execute(&setup).await?;
+            if let Err(e) = worker.get().batch_execute(&check).await {
+                check_failed = Some(e);
+            }
             self.worker_sessions().push(session);
             workers.push(worker);
         }
@@ -1662,7 +2006,7 @@ impl BlocksCompressor {
                 && state.since_vacuum < state.vacuum_every
                 && let Some(&worker) = idle.last()
             {
-                self.wait_until_clear(conn, reporter).await?;
+                self.wait_until_clear(conn, reporter, state).await?;
                 self.pause_for_wal(conn, pace, state).await?;
                 let size = pace.batch_size();
                 let to = state.progress.last_block;
@@ -2020,6 +2364,14 @@ impl BlocksCompressor {
         failed: usize,
     ) -> Result<Done, StoreError> {
         #[derive(QueryableByName)]
+        struct Written {
+            #[diesel(sql_type = Bytea)]
+            hash: Vec<u8>,
+            #[diesel(sql_type = Text)]
+            xmin: String,
+        }
+
+        #[derive(QueryableByName)]
         struct Updated {
             #[diesel(sql_type = Bytea)]
             hash: Vec<u8>,
@@ -2073,19 +2425,21 @@ impl BlocksCompressor {
                         set data = coalesce(v.data, b.data), {ZSTD} = v.data_zstd
                        from unnest($1, $2, $3, $4) as v(hash, xmin, data, data_zstd)
                       where b.hash = v.hash and b.xmin = v.xmin::xid
-                     returning b.hash",
+                     returning b.hash, b.xmin::text as xmin",
                     blocks = self.blocks
                 ))
                 .bind::<Array<Bytea>, _>(&hashes)
                 .bind::<Array<Text>, _>(&xmins)
                 .bind::<Array<Nullable<Jsonb>>, _>(&datas)
                 .bind::<Array<Nullable<Bytea>>, _>(&data_zstds)
-                .load::<Hash>(conn)
+                .load::<Written>(conn)
                 .await?
             };
+            // All rows we wrote carry the id of our transaction
+            done.xid = <[Written]>::first(&updated).map(|row| row.xmin.clone());
             // `returning` shows the new values before Postgres compresses
             // them or moves them out of line, so read their size afterwards
-            let updated: Vec<Vec<u8>> = updated.into_iter().map(|h| h.hash).collect();
+            let updated: Vec<Vec<u8>> = updated.into_iter().map(|row| row.hash).collect();
             let updated = if updated.is_empty() {
                 Vec::new()
             } else {
@@ -2155,7 +2509,7 @@ impl BlocksCompressor {
                 .await?;
             let hashes = state.retry.clone();
             for hashes in hashes.chunks(RETRY_BATCH_SIZE) {
-                self.wait_until_clear(conn, reporter).await?;
+                self.wait_until_clear(conn, reporter, state).await?;
                 let batch = Batch::Hashes(hashes);
                 let done = self
                     .rewrite(conn, req.compression, reporter, &batch)
@@ -2376,6 +2730,122 @@ mod tests {
         batches.failed = None;
         assert_eq!(40, batches.written_up_to(40));
         assert_eq!(0, batches.len());
+    }
+
+    #[test]
+    fn keep_the_oldest_transaction_that_wrote() {
+        let mut state = State {
+            progress: CompressBlocksProgress::default(),
+            retry: Vec::new(),
+            vacuum_every: 0,
+            since_vacuum: 0,
+            rows_since_vacuum: 0,
+            counts_dead_rows: false,
+            first_write: None,
+            max_wal_backlog: 0,
+        };
+        let done = |xid: &str| Done {
+            xid: Some(xid.to_string()),
+            ..Done::default()
+        };
+        // Workers finish in any order
+        state.wrote(&done("120"));
+        state.wrote(&done("110"));
+        state.wrote(&done("130"));
+        assert_eq!(Some("110"), state.first_write.as_deref());
+        // Transaction ids wrap around after 2^32
+        state.first_write = None;
+        state.wrote(&done("4294967290"));
+        state.wrote(&done("5"));
+        assert_eq!(Some("4294967290"), state.first_write.as_deref());
+        // A batch that wrote nothing has no transaction
+        state.wrote(&Done::default());
+        assert_eq!(Some("4294967290"), state.first_write.as_deref());
+    }
+
+    fn archiver(last_archived_wal: Option<&str>, lsn: u64) -> Archiver {
+        Archiver {
+            archiving: true,
+            last_archived_wal: last_archived_wal.map(str::to_string),
+            failing: false,
+            last_failed_wal: None,
+            lsn: lsn as i64,
+            segment_size: 16 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn archiver_backlog() {
+        const SEGMENT: u64 = 16 * 1024 * 1024;
+        const MAX: u64 = 8 * SEGMENT;
+
+        // Not archiving, or archiving and keeping up
+        let off = Archiver {
+            archiving: false,
+            ..archiver(None, 100 * SEGMENT)
+        };
+        assert!(off.holders(MAX).is_empty());
+        let wal = "000000010000000000000009";
+        assert!(archiver(Some(wal), 12 * SEGMENT).holders(MAX).is_empty());
+
+        // Too far behind, or failing
+        let behind = archiver(Some(wal), 30 * SEGMENT).holders(MAX);
+        assert_eq!(
+            vec!["the WAL archiver is 335 MB behind".to_string()],
+            behind
+        );
+        let failing = Archiver {
+            failing: true,
+            last_failed_wal: Some("00000001000000000000000A".to_string()),
+            ..archiver(Some(wal), 12 * SEGMENT)
+        };
+        assert_eq!(
+            vec!["the WAL archiver fails to archive 00000001000000000000000A".to_string()],
+            failing.holders(MAX)
+        );
+
+        // Without a file it archived, we can not tell how far behind it is
+        for name in [None, Some("00000002.history")] {
+            let unknown = archiver(name, 12 * SEGMENT).holders(MAX);
+            assert_eq!(1, unknown.len(), "{name:?}");
+            assert!(unknown[0].contains("can not tell"), "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn wal_file_names_to_lsn() {
+        const SEGMENT: u64 = 16 * 1024 * 1024;
+
+        let end = |name| wal_file_end(name, SEGMENT);
+        assert_eq!(Some(4 * SEGMENT), end("000000010000000000000003"));
+        // The timeline does not matter
+        assert_eq!(Some(4 * SEGMENT), end("0000000A0000000000000003"));
+        assert_eq!(
+            Some((2 << 32) + 11 * SEGMENT),
+            end("00000001000000020000000A")
+        );
+        assert_eq!(Some(1 << 32), end("0000000100000000000000FF"));
+        // Backup history files and partial segments name a segment, too
+        assert_eq!(
+            Some(4 * SEGMENT),
+            end("000000010000000000000003.00000028.backup")
+        );
+        assert_eq!(Some(4 * SEGMENT), end("000000010000000000000003.partial"));
+        // Larger segments mean fewer of them per 4 GiB
+        assert_eq!(
+            Some((5 << 32) + 2 * (1 << 30)),
+            wal_file_end("000000010000000500000001", 1 << 30)
+        );
+        // Timeline history files, segments that can not exist, and garbage
+        for name in [
+            "00000002.history",
+            "000000010000000000000100",
+            "00000001000000000000000G",
+            "",
+        ] {
+            assert_eq!(None, end(name), "{name}");
+        }
+        assert_eq!(None, wal_file_end("000000010000000000000003", 0));
     }
 
     #[test]

@@ -639,6 +639,10 @@ pub enum CompressBlocksCommand {
         /// or the size of the index of the TOAST table if that is bigger
         #[clap(long, value_parser = clap::value_parser!(u64).range(1..))]
         vacuum_every: Option<u64>,
+        /// Pause while a replication slot or the WAL archiver holds back
+        /// more than this many GB of WAL
+        #[clap(long, default_value = "8", value_parser = clap::value_parser!(u64).range(1..))]
+        max_wal_backlog: u64,
         /// How many batches to write at once, each on a connection of its own;
         /// --pool-size is raised to make room for them
         #[clap(long, default_value = "4", value_parser = clap::value_parser!(u64).range(1..=1000))]
@@ -1600,8 +1604,19 @@ async fn main() -> anyhow::Result<()> {
                             compression,
                             max_rate,
                             vacuum_every,
+                            max_wal_backlog,
                             jobs,
-                        } => run(chain_store, compression, max_rate, vacuum_every, jobs).await,
+                        } => {
+                            run(
+                                chain_store,
+                                compression,
+                                max_rate,
+                                vacuum_every,
+                                max_wal_backlog,
+                                jobs,
+                            )
+                            .await
+                        }
                         Status => status(chain_store).await,
                     }
                 }
