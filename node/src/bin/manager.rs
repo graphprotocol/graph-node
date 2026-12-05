@@ -635,8 +635,8 @@ pub enum CompressBlocksCommand {
         /// How many MB of WAL to write per second at most
         #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
         max_rate: u64,
-        /// Run VACUUM after rewriting this many GB of blocks. By default, the
-        /// size of the index of the TOAST table, but at least 1 GiB
+        /// Run VACUUM after rewriting this many GB of blocks. By default 50,
+        /// or the size of the index of the TOAST table if that is bigger
         #[clap(long, value_parser = clap::value_parser!(u64).range(1..))]
         vacuum_every: Option<u64>,
         /// Pause while a replication slot or the WAL archiver holds back
