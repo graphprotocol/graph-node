@@ -50,13 +50,13 @@ const LOG_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
 /// If replicas are lagging by more than this, the copying code will pause
 /// for a while to allow replicas to catch up
-const MAX_REPLICATION_LAG: Duration = Duration::from_secs(60);
+pub(crate) const MAX_REPLICATION_LAG: Duration = Duration::from_secs(60);
 /// If replicas need to catch up, do not resume copying until the lag is
 /// less than this
-const ACCEPTABLE_REPLICATION_LAG: Duration = Duration::from_secs(30);
+pub(crate) const ACCEPTABLE_REPLICATION_LAG: Duration = Duration::from_secs(30);
 /// When replicas are lagging too much, sleep for this long before checking
 /// the lag again
-const REPLICATION_SLEEP: Duration = Duration::from_secs(10);
+pub(crate) const REPLICATION_SLEEP: Duration = Duration::from_secs(10);
 
 lazy_static! {
     pub(crate) static ref BATCH_STATEMENT_TIMEOUT: Option<String> = ENV_VARS

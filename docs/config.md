@@ -132,7 +132,8 @@ can not get that lock within 2 seconds, it tries again later and stores blocks
 uncompressed until that succeeds.
 
 Only blocks that are written after changing this setting are affected; blocks
-that are already in the cache can be read regardless of the setting. Before
+that are already in the cache can be read regardless of the setting. They can be
+compressed with `graphman chain compress-blocks`. Before
 setting this to anything other than `"none"`, all nodes must run a version of
 `graph-node` that can read compressed blocks, as older versions will fetch
 compressed blocks from the chain's provider again each time they need them.

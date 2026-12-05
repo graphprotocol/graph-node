@@ -131,6 +131,12 @@ impl PermittedConnection {
         TransactionBuilder::new(self)
     }
 
+    /// Take the connection out of the pool, so that it is closed when it is
+    /// dropped rather than handed out again, even with a query still running
+    pub(crate) fn detach(self) -> diesel_async::AsyncPgConnection {
+        deadpool::managed::Object::take(self.conn)
+    }
+
     /// Run `callback` inside a transaction on this connection. Commits on
     /// `Ok`, rolls back on `Err`. The callback receives `&mut PermittedConnection`;
     /// pass it to functions needing `&mut AsyncPgConnection` via deref coercion.
@@ -500,6 +506,11 @@ impl ConnectionPool {
     /// available.
     pub async fn get_permitted(&self) -> Result<PermittedConnection, StoreError> {
         self.get_ready()?.get_permitted().await
+    }
+
+    /// The most connections this pool opens at once
+    pub(crate) fn max_size(&self) -> Result<usize, StoreError> {
+        Ok(self.get_ready()?.pool.status().max_size)
     }
 
     /// Get a connection from the pool for foreign data wrapper access;

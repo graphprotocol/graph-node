@@ -1,0 +1,2386 @@
+//! Compress blocks that are already in the block cache by rewriting each block
+//! where it is stored, in batches that several connections write at once, while
+//! the chain is in use. A block that a node changes meanwhile keeps its changes
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::anyhow;
+use async_trait::async_trait;
+use diesel::sql_query;
+use diesel::sql_types::{Array, BigInt, Bool, Bytea, Integer, Jsonb, Nullable, Text};
+use diesel_async::{AsyncConnection as _, RunQueryDsl as _, SimpleAsyncConnection as _};
+use graph::futures03::future::{join, join_all};
+use graph::prelude::{Error, Logger, StoreError, serde_json as json, warn};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::block_compression::{BlockCompression, decompress, is_placeholder};
+use crate::chain_store::{Storage, ZSTD_COLUMN as ZSTD};
+use crate::pool::PermittedConnection;
+use crate::vid_batcher::AdaptiveBatchSize;
+use crate::{AsyncPgConnection, ConnectionPool, advisory_lock, catalog, copy};
+
+/// We hold a whole batch in memory, so a batch has at most this many blocks,
+/// and ends once its blocks take up this many bytes as they are stored
+const MAX_BATCH_SIZE: i64 = 10_000;
+const MAX_BATCH_BYTES: i64 = 32 << 20;
+const INITIAL_BATCH_SIZE: i64 = 10;
+/// Blocks we try again are few, and we look them up by hash
+const RETRY_BATCH_SIZE: usize = 100;
+/// How long we want one batch to take
+const BATCH_DURATION: Duration = Duration::from_secs(1);
+
+/// Queries that need a conflicting lock queue behind us while we wait for a
+/// lock, so give up quickly. This must be longer than the default
+/// `deadlock_timeout` of 1s, or Postgres won't cancel autovacuum for us
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often to try again to rewrite blocks that were locked or changed when
+/// we first tried, and how long to wait before each new attempt
+const RETRY_ATTEMPTS: usize = 3;
+const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Bytes of blocks to rewrite between runs of VACUUM, unless the TOAST index it
+/// reads is bigger. With small blocks each VACUUM visits most of the TOAST table
+/// however much was rewritten, so running it less often saves much time
+const DEFAULT_VACUUM_EVERY: u64 = 50_000_000_000;
+
+/// How many bytes of blocks to rewrite between two runs of VACUUM when the
+/// TOAST table's index takes `index` bytes and no interval was asked for
+fn default_vacuum_every(index: u64) -> u64 {
+    index.max(DEFAULT_VACUUM_EVERY)
+}
+
+/// How often our VACUUM checks whether others wait for a lock on the table,
+/// and how long they may wait before it gives way and we try again later
+const VACUUM_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_LOCK_WAIT: Duration = Duration::from_secs(1);
+const VACUUM_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// Settings for our VACUUM. A short cost delay keeps it from hogging I/O
+const VACUUM_MEMORY: &str = "1GB";
+const VACUUM_COST_DELAY_MS: u64 = 2;
+/// How often the server checks during our VACUUM whether we are still
+/// there, and how long we wait for our VACUUM to stop after cancelling it
+const CLIENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// How long we clean up after the user pressed Ctrl-C at most
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Marks the statement of our VACUUM so that we never cancel anything else
+const VACUUM_MARKER: &str = "/* graph-node compress-blocks */";
+
+const MB: u64 = 1_000_000;
+
+/// The table that a database migration creates for the progress of each
+/// chain's run
+const PROGRESS_TABLE: &str = "public.compress_blocks_progress";
+
+/// How long to wait before checking whether a reason to pause went away
+const PAUSE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often we try to add the column for compressed blocks, `PAUSE_INTERVAL`
+/// apart, before we give up
+const COLUMN_ATTEMPTS: usize = 6;
+
+pub struct CompressBlocksRequest {
+    /// How to store the blocks. With `None`, compressed blocks are
+    /// uncompressed
+    pub compression: BlockCompression,
+    /// How many bytes of WAL to write per second at most
+    pub max_wal_rate: u64,
+    /// Run VACUUM after rewriting this many bytes of blocks. By default 50 GB,
+    /// or the size of the index of the TOAST table if that is bigger
+    pub vacuum_every: Option<u64>,
+    /// How many batches to write at once, each on a connection of its own
+    pub jobs: usize,
+}
+
+impl CompressBlocksRequest {
+    /// How many connections a run with `jobs` workers uses at once: 1 for
+    /// each worker, 1 of its own and 1 for VACUUM
+    pub fn connections_for(jobs: usize) -> usize {
+        jobs.max(1) + 2
+    }
+}
+
+/// How far compressing blocks has gotten
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompressBlocksProgress {
+    /// How the blocks are being stored
+    pub compression: BlockCompression,
+    /// All blocks with a smaller number have been rewritten
+    pub next_block: i64,
+    /// The last block that needs to be rewritten
+    pub last_block: i64,
+    /// How many blocks were locked or changed when we wanted to rewrite them
+    /// and still need to be tried again
+    pub retry: usize,
+    /// How many blocks were left as they were because they were locked or
+    /// changed every time we tried to rewrite them
+    pub skipped: usize,
+    /// How many blocks were left as they were because they could not be
+    /// converted, for example since their compressed data was damaged
+    pub failed: usize,
+    /// How many blocks this process rewrote
+    pub blocks: usize,
+    /// How much space these blocks took up before and after
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    /// How much WAL the database wrote while this process ran
+    pub wal_bytes: u64,
+}
+
+/// What is known about compressing the blocks of a chain
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompressBlocksStatus {
+    NotStarted,
+    Unfinished(CompressBlocksProgress),
+    Finished(CompressBlocksProgress),
+}
+
+/// Why a run pauses
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompressBlocksPause {
+    /// Replicas lag behind by this much
+    ReplicaLag(Duration),
+    /// Our VACUUM gave way to these sessions that waited for a lock
+    VacuumGaveWay { table: String, waiters: Vec<String> },
+    /// Adding the column for compressed blocks failed with `error`
+    NoColumn { table: String, error: String },
+}
+
+impl fmt::Display for CompressBlocksPause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CompressBlocksPause::ReplicaLag(lag) => write!(
+                f,
+                "replicas are lagging by {}s; waiting for them to catch up",
+                lag.as_secs()
+            ),
+            CompressBlocksPause::VacuumGaveWay { table, waiters } => write!(
+                f,
+                "stopped VACUUM of {table} since others waited for a lock on it: {}; \
+                 trying again once nobody waits",
+                waiters.join(", ")
+            ),
+            CompressBlocksPause::NoColumn { table, error } => write!(
+                f,
+                "could not add the column {ZSTD} to {table}: {error}; trying again in {}s",
+                PAUSE_INTERVAL.as_secs()
+            ),
+        }
+    }
+}
+
+/// Points in a run at which tests can change the database
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressBlocksStep {
+    /// The blocks with numbers from `first` to `last` were read but not
+    /// written yet
+    Read { first: i64, last: i64 },
+    /// All blocks before `next_block` have been rewritten
+    Written { next_block: i64 },
+    /// We are about to try again to rewrite blocks that were locked or
+    /// changed
+    Retry { attempt: usize, blocks: usize },
+    /// We are about to run VACUUM on the blocks table
+    Vacuum,
+    /// Our VACUUM is running, and we are about to check whether it needs to
+    /// give way
+    VacuumRunning,
+    /// The user pressed Ctrl-C, and we are about to clean up
+    Stopping,
+}
+
+#[async_trait]
+pub trait CompressBlocksReporter: Send {
+    fn message(&mut self, msg: &str);
+
+    fn progress(&mut self, progress: &CompressBlocksProgress);
+
+    /// The run pauses because of `pause` and checks again in a while.
+    /// Returning an error stops the run
+    fn paused(&mut self, pause: &CompressBlocksPause) -> Result<(), StoreError> {
+        self.message(&format!("pausing: {pause}"));
+        Ok(())
+    }
+
+    /// The run reached `step`. Tests use this to change the database at
+    /// that point; returning an error stops the run
+    async fn reached(&mut self, _step: CompressBlocksStep) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[derive(QueryableByName)]
+struct BlockRow {
+    #[diesel(sql_type = Bytea)]
+    hash: Vec<u8>,
+    #[diesel(sql_type = BigInt)]
+    number: i64,
+    /// The row's `xmin`, which changes whenever the row is written
+    #[diesel(sql_type = Text)]
+    xmin: String,
+    #[diesel(sql_type = Jsonb)]
+    data: json::Value,
+    #[diesel(sql_type = Nullable<Bytea>)]
+    data_zstd: Option<Vec<u8>>,
+    /// How much space `data` and `data_zstd` take up
+    #[diesel(sql_type = BigInt)]
+    size: i64,
+}
+
+/// How to rewrite a row
+#[derive(Debug, PartialEq)]
+struct Rewrite {
+    hash: Vec<u8>,
+    xmin: String,
+    /// The new `data`, or `None` to keep it as it is
+    data: Option<json::Value>,
+    data_zstd: Option<Vec<u8>>,
+    /// How much space the row's data took up before
+    old_size: u64,
+}
+
+impl BlockRow {
+    /// Return how to rewrite the row so that the block is stored with
+    /// `compression`, or `None` if it does not need to be rewritten. Without
+    /// compression, `data_zstd` must have been read
+    fn rewrite(self, compression: BlockCompression) -> Result<Option<Rewrite>, Error> {
+        let BlockRow {
+            hash,
+            xmin,
+            data,
+            data_zstd,
+            size,
+            ..
+        } = self;
+        let (data, data_zstd) = match compression {
+            BlockCompression::Zstd(_) => {
+                if is_placeholder(&data) {
+                    return Ok(None);
+                }
+                let Some((placeholder, bytes)) = compression.encode(&data)? else {
+                    return Ok(None);
+                };
+                anyhow::ensure!(
+                    json::from_slice::<json::Value>(&decompress(&bytes)?)? == data,
+                    "uncompressing the block produces different data"
+                );
+                (Some(placeholder), Some(bytes))
+            }
+            BlockCompression::None => {
+                if is_placeholder(&data) {
+                    let bytes = data_zstd.ok_or_else(|| anyhow!("there is no compressed data"))?;
+                    let block: json::Value = json::from_slice(&decompress(&bytes)?)?;
+                    (Some(block), None)
+                } else if data_zstd.is_some() {
+                    // Code that does not know about compressed blocks left an
+                    // outdated value behind that readers ignore
+                    (None, None)
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
+        Ok(Some(Rewrite {
+            hash,
+            xmin,
+            data,
+            data_zstd,
+            old_size: size as u64,
+        }))
+    }
+}
+
+#[derive(QueryableByName)]
+struct ProgressRow {
+    #[diesel(sql_type = BigInt)]
+    next_block: i64,
+    #[diesel(sql_type = BigInt)]
+    last_block: i64,
+    #[diesel(sql_type = Text)]
+    compression: String,
+    #[diesel(sql_type = Array<Bytea>)]
+    retry: Vec<Vec<u8>>,
+    #[diesel(sql_type = BigInt)]
+    skipped: i64,
+    #[diesel(sql_type = BigInt)]
+    failed: i64,
+    #[diesel(sql_type = BigInt)]
+    since_vacuum: i64,
+    #[diesel(sql_type = BigInt)]
+    rows_since_vacuum: i64,
+}
+
+#[derive(QueryableByName)]
+struct Running {
+    #[diesel(sql_type = Bool)]
+    running: bool,
+}
+
+#[derive(QueryableByName)]
+struct Number {
+    #[diesel(sql_type = Nullable<BigInt>)]
+    number: Option<i64>,
+}
+
+#[derive(QueryableByName)]
+struct Hash {
+    #[diesel(sql_type = Bytea)]
+    hash: Vec<u8>,
+}
+
+/// A session that waits for a lock
+#[derive(QueryableByName)]
+struct Waiter {
+    #[diesel(sql_type = Integer)]
+    pid: i32,
+    #[diesel(sql_type = Text)]
+    what: String,
+}
+
+async fn is_true(conn: &mut AsyncPgConnection, query: String) -> Result<bool, StoreError> {
+    #[derive(QueryableByName)]
+    struct Res {
+        #[diesel(sql_type = Bool)]
+        res: bool,
+    }
+
+    Ok(sql_query(query).get_result::<Res>(conn).await?.res)
+}
+
+async fn text(conn: &mut AsyncPgConnection, query: String) -> Result<String, StoreError> {
+    #[derive(QueryableByName)]
+    struct Res {
+        #[diesel(sql_type = Text)]
+        res: String,
+    }
+
+    Ok(sql_query(query).get_result::<Res>(conn).await?.res)
+}
+
+async fn number(conn: &mut AsyncPgConnection, query: String) -> Result<Option<i64>, StoreError> {
+    Ok(sql_query(query).get_result::<Number>(conn).await?.number)
+}
+
+/// How much to do at once, and how long to pause so that the server writes
+/// no more WAL than we allow
+struct Pace {
+    batch_size: AdaptiveBatchSize,
+    max_wal_rate: u64,
+    /// When we last looked at the server's WAL position, and where it was
+    looked: Option<(Instant, u64)>,
+    /// How long we still need to pause for the WAL written until then
+    owed: Duration,
+}
+
+impl Pace {
+    fn new(max_wal_rate: u64) -> Self {
+        let mut batch_size = AdaptiveBatchSize::with_size(INITIAL_BATCH_SIZE);
+        batch_size.target = BATCH_DURATION;
+        Pace {
+            batch_size,
+            max_wal_rate: max_wal_rate.max(1),
+            looked: None,
+            owed: Duration::ZERO,
+        }
+    }
+
+    fn batch_size(&self) -> i64 {
+        self.batch_size.size
+    }
+
+    /// Adjust the batch size after a batch of `size` blocks took `elapsed`.
+    /// With several jobs, batches end long after later ones were handed out
+    /// at other sizes, so start from the size this batch had
+    fn adapt(&mut self, size: i64, elapsed: Duration) {
+        self.batch_size.size = size;
+        self.batch_size.adapt(elapsed);
+        self.batch_size.size = self.batch_size.size.clamp(1, MAX_BATCH_SIZE);
+    }
+
+    /// The server's WAL is at `lsn` at `now`. Return how much it wrote since
+    /// we last looked, and how long to pause so that it writes no more than
+    /// `max_wal_rate` bytes a second; writing less for a while earns nothing
+    fn wal(&mut self, now: Instant, lsn: u64) -> (u64, Duration) {
+        let Some((then, last)) = self.looked.replace((now, lsn)) else {
+            return (0, Duration::ZERO);
+        };
+        let written = lsn.saturating_sub(last);
+        let needed = Duration::from_secs_f64(written as f64 / self.max_wal_rate as f64);
+        self.owed = (self.owed + needed).saturating_sub(now.saturating_duration_since(then));
+        (written, self.owed)
+    }
+}
+
+/// Which blocks to rewrite
+enum Batch<'a> {
+    Numbers { first: i64, last: i64 },
+    Hashes(&'a [Vec<u8>]),
+}
+
+/// What we wrote for a batch
+#[derive(Default)]
+struct Done {
+    blocks: usize,
+    old_bytes: u64,
+    new_bytes: u64,
+    /// The blocks of the batch that need to be tried again
+    retry: Vec<Vec<u8>>,
+    /// How many blocks we could not convert
+    failed: usize,
+    /// How long the batch took
+    elapsed: Duration,
+}
+
+/// What a worker tells the run
+enum Event {
+    /// The worker reached a step, and waits until the reporter saw it
+    Step(CompressBlocksStep, oneshot::Sender<Result<(), StoreError>>),
+    Message(String),
+    /// The worker is done with the batch that starts with block `first`
+    Done {
+        worker: usize,
+        first: i64,
+        res: Result<Done, StoreError>,
+    },
+}
+
+/// Passes what a worker reports on to the run, which has the reporter
+struct WorkerReporter {
+    events: mpsc::UnboundedSender<Event>,
+    logger: Logger,
+}
+
+#[async_trait]
+impl CompressBlocksReporter for WorkerReporter {
+    fn message(&mut self, msg: &str) {
+        // Nobody reads the events of a run that ended, so log the message
+        if self.events.send(Event::Message(msg.to_string())).is_err() {
+            warn!(self.logger, "{msg}");
+        }
+    }
+
+    fn progress(&mut self, _: &CompressBlocksProgress) {}
+
+    async fn reached(&mut self, step: CompressBlocksStep) -> Result<(), StoreError> {
+        let stopped = || StoreError::from(anyhow!("the run stopped before it saw {step:?}"));
+        let (seen, wait) = oneshot::channel();
+        self.events
+            .send(Event::Step(step, seen))
+            .map_err(|_| stopped())?;
+        wait.await.map_err(|_| stopped())?
+    }
+}
+
+/// The batches handed out to workers, and those of them whose progress we
+/// still need to save
+#[derive(Default)]
+struct Batches {
+    /// Batches being written, by their first block, with their last block and
+    /// the size they were handed out at
+    running: BTreeMap<i64, (i64, i64)>,
+    /// Batches written while an earlier one still ran, by their first block
+    written: BTreeMap<i64, Done>,
+    /// The first block of the first batch that failed
+    failed: Option<i64>,
+}
+
+impl Batches {
+    /// How many batches are past the progress we saved
+    fn len(&self) -> usize {
+        self.running.len() + self.written.len()
+    }
+
+    /// The first block that is not written yet, when the batches handed out
+    /// so far end just before `next`
+    fn written_up_to(&self, next: i64) -> i64 {
+        self.running
+            .keys()
+            .copied()
+            .chain(self.failed)
+            .fold(next, i64::min)
+    }
+
+    /// Take the written batches that start before `block`
+    fn take_before(&mut self, block: i64) -> Vec<Done> {
+        let later = self.written.split_off(&block);
+        std::mem::replace(&mut self.written, later)
+            .into_values()
+            .collect()
+    }
+}
+
+/// A session of the database, which the microsecond it started at tells
+/// apart from later sessions with the same process id
+#[derive(QueryableByName)]
+struct Session {
+    #[diesel(sql_type = Integer)]
+    pid: i32,
+    #[diesel(sql_type = BigInt)]
+    started: i64,
+}
+
+/// How many rows of a table were ever updated or deleted, and how many are
+/// dead, as the statistics count them
+#[derive(QueryableByName)]
+struct RowStats {
+    #[diesel(sql_type = BigInt)]
+    changed: i64,
+    #[diesel(sql_type = BigInt)]
+    dead: i64,
+}
+
+/// The progress of a run and the blocks it needs to try again
+struct State {
+    progress: CompressBlocksProgress,
+    retry: Vec<Vec<u8>>,
+    /// Run VACUUM after rewriting this many bytes of blocks
+    vacuum_every: u64,
+    /// How many bytes of blocks, in how many rows, we rewrote since the last
+    /// VACUUM
+    since_vacuum: u64,
+    rows_since_vacuum: u64,
+    /// Whether the server counts the dead rows VACUUM leaves behind as it ends
+    counts_dead_rows: bool,
+}
+
+impl State {
+    /// Count the blocks that a batch rewrote
+    fn wrote(&mut self, done: &Done) {
+        let progress = &mut self.progress;
+        progress.blocks += done.blocks;
+        progress.old_bytes += done.old_bytes;
+        progress.new_bytes += done.new_bytes;
+        self.since_vacuum += done.old_bytes;
+        self.rows_since_vacuum += done.blocks as u64;
+    }
+}
+
+/// Compress the blocks of a chain that has its own schema
+pub(crate) struct BlocksCompressor {
+    nsp: String,
+    /// The table with the blocks
+    blocks: String,
+    /// How far we got
+    progress: String,
+    /// What the chain store knows about the blocks table
+    storage: Storage,
+    logger: Logger,
+    /// Where VACUUM gets its connection
+    pool: ConnectionPool,
+    /// The process id of our VACUUM while it runs, and 0 otherwise
+    vacuum_pid: AtomicI32,
+    /// The sessions of our workers while they run
+    workers: Mutex<Vec<Session>>,
+}
+
+/// The connection of a run, which holds the lock that keeps two runs apart.
+/// If the run is dropped before it ends, close the connection rather than
+/// put it back in the pool, so that the lock does not outlive the run
+struct CloseOnDrop(Option<PermittedConnection>);
+
+impl CloseOnDrop {
+    fn get(&mut self) -> &mut AsyncPgConnection {
+        self.0
+            .as_mut()
+            .expect("the connection is there until released")
+    }
+
+    /// Put the connection back in the pool unless it was closed
+    fn release(mut self) {
+        self.0.take();
+    }
+
+    /// Close the connection now
+    fn close(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Resolve when the user presses Ctrl-C. Listening for it replaces the
+/// default of ending the process, so if listening fails, never resolve
+async fn interrupted(logger: &Logger) {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        warn!(logger, "can not listen for Ctrl-C to stop compressing blocks cleanly";
+              "error" => e.to_string());
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The number in the name of the namespace, which is unique in a database
+fn lock_id(nsp: &str) -> Result<i32, StoreError> {
+    nsp.trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .map_err(|_| anyhow!("unexpected name for a namespace: {nsp}").into())
+}
+
+impl BlocksCompressor {
+    pub(crate) fn new(
+        storage: Storage,
+        logger: Logger,
+        pool: ConnectionPool,
+    ) -> Result<Self, StoreError> {
+        let nsp = storage.to_string();
+        let blocks = storage
+            .blocks_qname()
+            .ok_or_else(|| anyhow!("the blocks in {nsp} are shared with other chains"))?
+            .to_string();
+        Ok(BlocksCompressor {
+            progress: PROGRESS_TABLE.to_string(),
+            nsp,
+            blocks,
+            storage,
+            logger,
+            pool,
+            vacuum_pid: AtomicI32::new(0),
+            workers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn lock_id(&self) -> Result<i32, StoreError> {
+        lock_id(&self.nsp)
+    }
+
+    /// Make sure that nobody else compresses these blocks, and that none of
+    /// our statements waits long for a lock on the table, since queries that
+    /// need a conflicting lock would queue behind it
+    async fn lock(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        if !advisory_lock::try_lock_compressing(conn, self.lock_id()?).await? {
+            return Err(anyhow!("another process is compressing {}", self.blocks).into());
+        }
+        let timeout = format!("set lock_timeout = {}", LOCK_TIMEOUT.as_millis());
+        match conn.batch_execute(&timeout).await {
+            Ok(()) => Ok(()),
+            Err(e) => self.unlock(conn, Err(e.into())).await,
+        }
+    }
+
+    /// Undo `lock` and return `res`
+    async fn unlock<R>(
+        &self,
+        conn: &mut AsyncPgConnection,
+        res: Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let reset = conn
+            .batch_execute("reset lock_timeout")
+            .await
+            .map_err(StoreError::from);
+        let unlocked = advisory_lock::unlock_compressing(conn, self.lock_id()?).await;
+        let mut failures = Vec::new();
+        for (what, e) in [
+            ("resetting the lock timeout", reset),
+            ("releasing the lock", unlocked),
+        ]
+        .into_iter()
+        .filter_map(|(what, r)| r.err().map(|e| (what, e)))
+        {
+            failures.push(format!("{what} failed: {e:#}"));
+        }
+        match (res, failures.is_empty()) {
+            (res, true) => res,
+            (Ok(_), false) => Err(anyhow!("{}", failures.join("; ")).into()),
+            (Err(e), false) => Err(anyhow!("{e:#}; {}", failures.join("; ")).into()),
+        }
+    }
+
+    pub(crate) async fn status(
+        &self,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<CompressBlocksStatus, StoreError> {
+        self.check_progress_table(conn).await?;
+        Ok(match self.load(conn).await? {
+            None => CompressBlocksStatus::NotStarted,
+            Some(state) if Self::is_unfinished(&state) => {
+                CompressBlocksStatus::Unfinished(state.progress)
+            }
+            Some(state) => CompressBlocksStatus::Finished(state.progress),
+        })
+    }
+
+    /// graphman does not run database migrations, and the table for the
+    /// progress, or its newest column, is missing until something else does
+    async fn check_progress_table(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        let migrated = format!(
+            "select exists(select 1 from pg_attribute
+                            where attrelid = to_regclass('{}')
+                              and attname = 'rows_since_vacuum' and not attisdropped) as res",
+            self.progress
+        );
+        if is_true(conn, migrated).await? {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "the table {} is missing or out of date since the database migrations of this version of \
+             graph-node have not run yet; graphman does not run them itself, so run \
+             `graphman --config <config> database migrate` or start a graph-node of this \
+             version first",
+            self.progress
+        )
+        .into())
+    }
+
+    fn is_unfinished(state: &State) -> bool {
+        state.progress.next_block <= state.progress.last_block || !state.retry.is_empty()
+    }
+
+    /// Store all blocks with `req.compression`. If an earlier run with the
+    /// same compression did not finish, continue it
+    pub(crate) async fn run(
+        &self,
+        conn: PermittedConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let mut conn = CloseOnDrop(Some(conn));
+        let res = match self.check_pool(req.jobs) {
+            Ok(()) => self.run_on(&mut conn, req, reporter).await,
+            Err(e) => Err(e),
+        };
+        conn.release();
+        res
+    }
+
+    /// Run as `role` to see what users without some privileges get
+    #[cfg(debug_assertions)]
+    pub(crate) async fn run_as_for_tests(
+        &self,
+        conn: PermittedConnection,
+        role: &str,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        self.check_pool(req.jobs)?;
+        let mut conn = CloseOnDrop(Some(conn));
+        conn.get()
+            .batch_execute(&format!("set role \"{role}\""))
+            .await?;
+        let res = self.run_on(&mut conn, req, reporter).await;
+        if let Some(open) = conn.0.as_mut() {
+            open.batch_execute("reset role").await?;
+        }
+        conn.release();
+        res
+    }
+
+    async fn run_on(
+        &self,
+        conn: &mut CloseOnDrop,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        self.lock(conn.get()).await?;
+        let res = tokio::select! {
+            res = self.run_locked(conn.get(), req, reporter) => res,
+            () = interrupted(&self.logger) => {
+                return self.stop_after_interrupt(conn, reporter).await;
+            }
+        };
+        self.unlock(conn.get(), res).await
+    }
+
+    /// Stop what our workers and our VACUUM still do and release the lock
+    /// after the user pressed Ctrl-C; the run saved its progress as batches
+    /// were written. If that takes too long or Ctrl-C comes again, close
+    async fn stop_after_interrupt<R>(
+        &self,
+        conn: &mut CloseOnDrop,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<R, StoreError> {
+        let msg = "interrupted; how far the run got is saved, and running the command again \
+                   continues from there";
+        let cleanup = async {
+            reporter.reached(CompressBlocksStep::Stopping).await?;
+            let mut failures = Vec::new();
+            if let Err(e) = self.cancel_dropped_workers().await {
+                failures.push(format!("stopping our workers failed: {e:#}"));
+            }
+            if let Err(e) = self.cancel_dropped_vacuum().await {
+                failures.push(format!("cancelling our VACUUM failed: {e:#}"));
+            }
+            let res = match failures.is_empty() {
+                true => Err(anyhow!(msg).into()),
+                false => Err(anyhow!("{msg}; {}", failures.join("; ")).into()),
+            };
+            self.unlock(conn.get(), res).await
+        };
+        let gave_up = tokio::select! {
+            res = tokio::time::timeout(STOP_TIMEOUT, cleanup) => match res {
+                Ok(res) => return res,
+                Err(_) => format!("cleaning up took more than {}s", STOP_TIMEOUT.as_secs()),
+            },
+            () = interrupted(&self.logger) => "Ctrl-C was pressed again".to_string(),
+        };
+        conn.close();
+        Err(anyhow!(
+            "{msg}; {gave_up}, so we closed the connection without cleaning up, and the \
+             server releases our lock and stops our VACUUM once it notices"
+        )
+        .into())
+    }
+
+    async fn run_locked(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        self.check_progress_table(conn).await?;
+        self.check_owner(conn).await?;
+        if !self.storage.has_zstd_column(conn).await? {
+            if req.compression == BlockCompression::None {
+                reporter.message(&format!("{} has no compressed blocks", self.blocks));
+                return Ok(CompressBlocksProgress {
+                    last_block: -1,
+                    ..Default::default()
+                });
+            }
+            self.add_zstd_column(conn, reporter).await?;
+        }
+
+        let mut state = self.start(conn, req.compression, reporter).await?;
+        state.vacuum_every = self.vacuum_every(conn, req).await?;
+        state.counts_dead_rows = self.counts_dead_rows(conn, reporter).await?;
+        let mut pace = Pace::new(req.max_wal_rate);
+        if state.progress.next_block <= state.progress.last_block {
+            self.rewrite_all(conn, req, reporter, &mut state, &mut pace)
+                .await?;
+        }
+
+        // The last blocks might have been deleted while we were working
+        if state.progress.next_block <= state.progress.last_block {
+            state.progress.next_block = state.progress.last_block + 1;
+            sql_query(format!(
+                "update {} set next_block = $1 where namespace = $2",
+                self.progress
+            ))
+            .bind::<BigInt, _>(state.progress.next_block)
+            .bind::<Text, _>(&self.nsp)
+            .execute(conn)
+            .await?;
+            reporter.progress(&state.progress);
+        }
+
+        self.retry(conn, req, reporter, &mut state, &mut pace)
+            .await?;
+        // Make the space of the last blocks we rewrote available, too. Stopping
+        // now would not keep the table from growing
+        if state.since_vacuum > 0 {
+            let held = self
+                .vacuum(conn, reporter, &mut pace, &mut state, false)
+                .await?;
+            if let Some(held) = held {
+                reporter.message(&format!(
+                    "{held}; their space is reused once that is resolved and VACUUM runs again"
+                ));
+            }
+        }
+        // The last report of our progress came before the last batches and
+        // VACUUM wrote their WAL
+        self.meter_wal(conn, &mut pace, &mut state).await?;
+        reporter.message(&format!(
+            "the server wrote {} MB of WAL during the run",
+            state.progress.wal_bytes / MB
+        ));
+        Self::left_as_they_were(state.progress)
+    }
+
+    /// Fail if blocks were left as they were, since they are not stored the
+    /// way we were asked to
+    fn left_as_they_were(
+        progress: CompressBlocksProgress,
+    ) -> Result<CompressBlocksProgress, StoreError> {
+        let CompressBlocksProgress {
+            failed, skipped, ..
+        } = progress;
+        if failed + skipped == 0 {
+            return Ok(progress);
+        }
+        let mut why = Vec::new();
+        if failed > 0 {
+            why.push(format!(
+                "{failed} could not be converted, as the messages above say"
+            ));
+        }
+        if skipped > 0 {
+            why.push(format!(
+                "{skipped} were locked or changed each time we tried"
+            ));
+        }
+        let count = match failed + skipped {
+            1 => "1 block as it was".to_string(),
+            n => format!("{n} blocks as they were"),
+        };
+        Err(anyhow!(
+            "left {count}: {}; running the command again tries them again",
+            why.join(" and ")
+        )
+        .into())
+    }
+
+    /// Only the owner can run VACUUM on the table, and VACUUM silently skips
+    /// tables that the user may not vacuum
+    async fn check_owner(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
+        let owner = text(
+            conn,
+            format!(
+                "select case when r.rolsuper or pg_has_role(current_user, c.relowner, 'USAGE')
+                             then '' else pg_get_userbyid(c.relowner)::text end as res
+                   from pg_class c, pg_roles r
+                  where c.oid = '{}'::regclass and r.rolname = current_user",
+                self.blocks
+            ),
+        )
+        .await?;
+        if owner.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "can not compress {}: only its owner {owner} can run VACUUM on it",
+                self.blocks
+            )
+            .into())
+        }
+    }
+
+    /// How many bytes of blocks to rewrite between two runs of VACUUM
+    async fn vacuum_every(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+    ) -> Result<u64, StoreError> {
+        if let Some(bytes) = req.vacuum_every {
+            return Ok(bytes.max(1));
+        }
+        let index = number(
+            conn,
+            format!(
+                "select coalesce(sum(pg_relation_size(i.indexrelid)), 0)::int8 as number
+                   from pg_class c join pg_index i on i.indrelid = c.reltoastrelid
+                  where c.oid = '{}'::regclass",
+                self.blocks
+            ),
+        )
+        .await?;
+        Ok(default_vacuum_every(index.unwrap_or(0) as u64))
+    }
+
+    async fn vacuum_if_due(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pace: &mut Pace,
+        state: &mut State,
+    ) -> Result<(), StoreError> {
+        if state.since_vacuum < state.vacuum_every {
+            return Ok(());
+        }
+        match self.vacuum(conn, reporter, pace, state, false).await? {
+            None => Ok(()),
+            Some(held) => Err(anyhow!(
+                "{held}. Stopped so that the table does not keep growing; every batch written \
+                 so far is saved, and running the command again once that is resolved \
+                 continues from where it stopped"
+            )
+            .into()),
+        }
+    }
+
+    /// Run VACUUM on the blocks table so that later writes reuse the space
+    /// that rewritten blocks took up, truncating its files if `truncate` is
+    /// set. Return what to look for if something holds back its cleanup
+    async fn vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pace: &mut Pace,
+        state: &mut State,
+        truncate: bool,
+    ) -> Result<Option<String>, StoreError> {
+        loop {
+            reporter.reached(CompressBlocksStep::Vacuum).await?;
+            let before = if state.counts_dead_rows {
+                // Count the rows we made dead before VACUUM counts what it left
+                sql_query("select pg_stat_force_next_flush()")
+                    .execute(conn)
+                    .await?;
+                Some(self.row_stats(conn).await?)
+            } else {
+                None
+            };
+
+            let start = Instant::now();
+            let waiters = self.try_vacuum(conn, reporter, truncate).await?;
+            if waiters.is_empty() {
+                reporter.message(&format!(
+                    "ran VACUUM on {} in {}s",
+                    self.blocks,
+                    start.elapsed().as_secs()
+                ));
+                let held = match before {
+                    Some(before) => {
+                        self.held_back(conn, &before, state.rows_since_vacuum)
+                            .await?
+                    }
+                    None => None,
+                };
+                // What VACUUM could not clean up still counts, so that the
+                // next run starts with a VACUUM
+                if held.is_none() {
+                    state.since_vacuum = 0;
+                    state.rows_since_vacuum = 0;
+                }
+                self.save_since_vacuum(conn, state).await?;
+                self.pause_for_wal(conn, pace, state).await?;
+                return Ok(held);
+            }
+
+            reporter.paused(&CompressBlocksPause::VacuumGaveWay {
+                table: self.blocks.clone(),
+                waiters,
+            })?;
+            while !self.lock_waiters(conn, 0).await?.is_empty() {
+                tokio::time::sleep(VACUUM_WATCH_INTERVAL).await;
+            }
+            tokio::time::sleep(VACUUM_RETRY_INTERVAL).await;
+        }
+    }
+
+    /// Run VACUUM and cancel it once anybody waited `MAX_LOCK_WAIT` for a lock
+    /// on the table; return who waited. Its connection leaves the pool, so a
+    /// VACUUM we stop watching never holds up whoever gets that connection next
+    async fn try_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        truncate: bool,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut vacuum_conn = self.pool.get_permitted().await?.detach();
+        let pid = sql_query("select pg_backend_pid()::int8 as number")
+            .get_result::<Number>(&mut vacuum_conn)
+            .await?
+            .number
+            .ok_or_else(|| anyhow!("could not read the process id of our VACUUM"))?
+            as i32;
+        vacuum_conn
+            .batch_execute(&format!(
+                "set maintenance_work_mem = '{VACUUM_MEMORY}';
+                 set vacuum_cost_delay = {VACUUM_COST_DELAY_MS};
+                 set statement_timeout = 0"
+            ))
+            .await?;
+        // If we die without cancelling it, the server stops our VACUUM once
+        // it notices that we are gone. Not every platform can notice
+        let check = format!(
+            "set client_connection_check_interval = {}",
+            CLIENT_CHECK_INTERVAL.as_millis()
+        );
+        if let Err(e) = vacuum_conn.batch_execute(&check).await {
+            reporter.message(&format!(
+                "the server can not stop our VACUUM by itself if this process dies, since \
+                 setting client_connection_check_interval failed: {e}"
+            ));
+        }
+
+        let vacuum = format!(
+            "{VACUUM_MARKER} vacuum (index_cleanup on, truncate {}) {}",
+            if truncate { "on" } else { "off" },
+            self.blocks
+        );
+        /// How watching our VACUUM ended
+        enum Watched {
+            Finished(Result<(), diesel::result::Error>),
+            GiveWay(Vec<String>),
+            Failed(StoreError),
+        }
+
+        self.vacuum_pid.store(pid, Ordering::SeqCst);
+        let vacuum = vacuum_conn.batch_execute(&vacuum);
+        tokio::pin!(vacuum);
+        let mut waiting_since: HashMap<i32, Instant> = HashMap::new();
+        let watched = loop {
+            tokio::select! {
+                res = &mut vacuum => break Watched::Finished(res),
+                _ = tokio::time::sleep(VACUUM_WATCH_INTERVAL) => {
+                    match self.watch_vacuum(conn, reporter, pid, &mut waiting_since).await {
+                        Ok(None) => {}
+                        Ok(Some(waiters)) => break Watched::GiveWay(waiters),
+                        Err(e) => break Watched::Failed(e),
+                    }
+                }
+            }
+        };
+        let res = match watched {
+            Watched::Finished(res) => res.map(|()| Vec::new()).map_err(StoreError::from),
+            Watched::GiveWay(waiters) => {
+                let cancelled = self.cancel_vacuum(conn, pid).await;
+                let ended = tokio::time::timeout(CANCEL_WAIT, &mut vacuum).await;
+                match (cancelled, ended) {
+                    // Our VACUUM finished before the cancel reached it
+                    (Ok(()), Ok(Ok(()))) => Ok(Vec::new()),
+                    (Ok(()), Ok(Err(_))) => Ok(waiters),
+                    (Err(e), _) => Err(e),
+                    (Ok(()), Err(_)) => Err(anyhow!(
+                        "our VACUUM did not stop within {}s of cancelling it",
+                        CANCEL_WAIT.as_secs()
+                    )
+                    .into()),
+                }
+            }
+            // Never leave our VACUUM running when we stop watching it
+            Watched::Failed(e) => {
+                let cancelled = self.cancel_vacuum(conn, pid).await;
+                let ended = tokio::time::timeout(CANCEL_WAIT, &mut vacuum).await;
+                match (cancelled, ended) {
+                    (Ok(()), Ok(_)) => Err(e),
+                    (Err(cancel), _) => {
+                        Err(anyhow!("{e:#}; cancelling our VACUUM failed, too: {cancel:#}").into())
+                    }
+                    (Ok(()), Err(_)) => Err(anyhow!(
+                        "{e:#}; our VACUUM did not stop within {}s of cancelling it",
+                        CANCEL_WAIT.as_secs()
+                    )
+                    .into()),
+                }
+            }
+        };
+        self.vacuum_pid.store(0, Ordering::SeqCst);
+        res
+    }
+
+    /// Check whether our VACUUM, running as `pid`, needs to give way, and
+    /// return who waited for it if it does
+    async fn watch_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        pid: i32,
+        waiting_since: &mut HashMap<i32, Instant>,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        reporter.reached(CompressBlocksStep::VacuumRunning).await?;
+        let waiters = self.lock_waiters(conn, pid).await?;
+        let now = Instant::now();
+        waiting_since.retain(|pid, _| waiters.iter().any(|w| w.pid == *pid));
+        let mut waited = false;
+        for waiter in &waiters {
+            let since = *waiting_since.entry(waiter.pid).or_insert(now);
+            waited |= now.duration_since(since) >= MAX_LOCK_WAIT;
+        }
+        Ok(waited.then(|| waiters.into_iter().map(|w| w.what).collect()))
+    }
+
+    /// The sessions other than `vacuum_pid` that wait for a lock on the
+    /// blocks table or its TOAST table
+    async fn lock_waiters(
+        &self,
+        conn: &mut AsyncPgConnection,
+        vacuum_pid: i32,
+    ) -> Result<Vec<Waiter>, StoreError> {
+        let waiters = sql_query(format!(
+            "select l.pid,
+                    format('session %s (user %s, application %s) waiting for %s',
+                           l.pid, coalesce(a.usename::text, '?'),
+                           coalesce(a.application_name, '?'), l.mode) as what
+               from pg_locks l left join pg_stat_activity a on a.pid = l.pid
+              where l.locktype = 'relation' and not l.granted
+                and l.database = (select oid from pg_database where datname = current_database())
+                and l.relation in (select oid from pg_class where oid = '{blocks}'::regclass
+                                   union all
+                                   select reltoastrelid from pg_class
+                                    where oid = '{blocks}'::regclass)
+                and l.pid <> $1 and l.pid <> pg_backend_pid()
+              order by l.pid",
+            blocks = self.blocks
+        ))
+        .bind::<Integer, _>(vacuum_pid)
+        .load::<Waiter>(conn)
+        .await?;
+        Ok(waiters)
+    }
+
+    /// Cancel our VACUUM, running as `pid`. If that fails on `conn`, which
+    /// may be what failed in the first place, try again on a new connection
+    async fn cancel_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        pid: i32,
+    ) -> Result<(), StoreError> {
+        match Self::cancel_backend(conn, pid).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let mut fresh = self.pool.get_permitted().await.map_err(|e2| {
+                    anyhow!("{e:#}; getting another connection to cancel it failed: {e2:#}")
+                })?;
+                Self::cancel_backend(&mut fresh, pid).await
+            }
+        }
+    }
+
+    async fn cancel_backend<C>(conn: &mut C, pid: i32) -> Result<(), StoreError>
+    where
+        C: diesel_async::AsyncConnection<Backend = diesel::pg::Pg> + Send,
+    {
+        sql_query(format!(
+            "select pg_cancel_backend(pid) from pg_stat_activity
+              where pid = $1 and state = 'active' and query like '{VACUUM_MARKER}%'"
+        ))
+        .bind::<Integer, _>(pid)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Cancel our VACUUM if one runs, for when the work that watched it was
+    /// dropped, and wait until it has stopped
+    async fn cancel_dropped_vacuum(&self) -> Result<(), StoreError> {
+        let pid = self.vacuum_pid.swap(0, Ordering::SeqCst);
+        if pid == 0 {
+            return Ok(());
+        }
+        let mut conn = self.pool.get_permitted().await?;
+        Self::cancel_backend(&mut conn, pid).await?;
+        let start = Instant::now();
+        let running = format!(
+            "select count(*) > 0 as running from pg_stat_activity
+              where pid = $1 and query like '{VACUUM_MARKER}%'"
+        );
+        while sql_query(&running)
+            .bind::<Integer, _>(pid)
+            .get_result::<Running>(&mut conn)
+            .await?
+            .running
+        {
+            if start.elapsed() > CANCEL_WAIT {
+                return Err(anyhow!(
+                    "our VACUUM (process {pid}) did not stop within {}s of cancelling it",
+                    CANCEL_WAIT.as_secs()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    /// Add the column for compressed blocks. A node might hold a lock that
+    /// keeps us from doing that for a moment, so try a few times
+    async fn add_zstd_column(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let mut attempt = 1;
+        while let Err(e) = self.storage.add_zstd_column(conn).await {
+            if attempt >= COLUMN_ATTEMPTS {
+                return Err(anyhow!(
+                    "could not add the column {ZSTD} to {} in {attempt} attempts: {e:#}",
+                    self.blocks
+                )
+                .into());
+            }
+            reporter.paused(&CompressBlocksPause::NoColumn {
+                table: self.blocks.clone(),
+                error: format!("{e:#}"),
+            })?;
+            tokio::time::sleep(PAUSE_INTERVAL).await;
+            attempt += 1;
+        }
+        reporter.message(&format!("{} has the column {ZSTD}", self.blocks));
+        Ok(())
+    }
+
+    /// Return the progress of the run to continue, or of a new run
+    async fn start(
+        &self,
+        conn: &mut AsyncPgConnection,
+        compression: BlockCompression,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<State, StoreError> {
+        let earlier = self.load(conn).await?;
+        // A run in place of one that stopped still has to VACUUM after what
+        // that one rewrote
+        let (since_vacuum, rows_since_vacuum) = earlier.as_ref().map_or((0, 0), |state| {
+            (state.since_vacuum, state.rows_since_vacuum)
+        });
+        if let Some(state) = earlier
+            && state.progress.compression == compression
+            && Self::is_unfinished(&state)
+        {
+            reporter.message(&format!(
+                "continuing the earlier run at block {}",
+                state.progress.next_block
+            ));
+            return Ok(state);
+        }
+
+        conn.transaction::<_, StoreError, _>(async |conn| {
+            sql_query(format!(
+                "delete from {} where namespace = $1",
+                self.progress
+            ))
+            .bind::<Text, _>(&self.nsp)
+            .execute(conn)
+            .await?;
+            sql_query(format!(
+                "insert into {}(namespace, next_block, last_block, compression,
+                                since_vacuum, rows_since_vacuum)
+                 select $2, coalesce(min(number), 0), coalesce(max(number), -1), $1, $3, $4
+                   from {}",
+                self.progress, self.blocks
+            ))
+            .bind::<Text, _>(compression.to_string())
+            .bind::<Text, _>(&self.nsp)
+            .bind::<BigInt, _>(since_vacuum as i64)
+            .bind::<BigInt, _>(rows_since_vacuum as i64)
+            .execute(conn)
+            .await?;
+            Ok(())
+        })
+        .await?;
+        self.load(conn)
+            .await?
+            .ok_or_else(|| anyhow!("{} has no row for {}", self.progress, self.nsp).into())
+    }
+
+    async fn load(&self, conn: &mut AsyncPgConnection) -> Result<Option<State>, StoreError> {
+        let row = sql_query(format!(
+            "select next_block, last_block, compression, retry, skipped, failed,
+                    since_vacuum, rows_since_vacuum
+               from {} where namespace = $1",
+            self.progress
+        ))
+        .bind::<Text, _>(&self.nsp)
+        .load::<ProgressRow>(conn)
+        .await?
+        .into_iter()
+        .next();
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let progress = CompressBlocksProgress {
+            compression: row.compression.parse()?,
+            next_block: row.next_block,
+            last_block: row.last_block,
+            retry: row.retry.len(),
+            skipped: row.skipped as usize,
+            failed: row.failed as usize,
+            ..Default::default()
+        };
+        Ok(Some(State {
+            progress,
+            retry: row.retry,
+            vacuum_every: DEFAULT_VACUUM_EVERY,
+            since_vacuum: row.since_vacuum as u64,
+            rows_since_vacuum: row.rows_since_vacuum as u64,
+            counts_dead_rows: false,
+        }))
+    }
+
+    /// Where the server's WAL ends. `pg_current_wal_lsn()` leaves out WAL
+    /// not yet written to disk, such as that of a VACUUM, which can wait for
+    /// the next round of the WAL writer
+    async fn wal_lsn(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
+        let lsn = number(
+            conn,
+            "select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::int8 as number"
+                .to_string(),
+        )
+        .await?;
+        Ok(lsn.unwrap_or(0) as u64)
+    }
+
+    /// Wait until nothing keeps us from writing more
+    async fn wait_until_clear(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        self.wait_for_replicas(conn, reporter).await
+    }
+
+    /// Whether VACUUM counts the dead rows it could not remove as it ends,
+    /// which Postgres does from version 15 on while it tracks table statistics
+    async fn counts_dead_rows(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<bool, StoreError> {
+        let counts = is_true(
+            conn,
+            "select current_setting('server_version_num')::int >= 150000
+                    and current_setting('track_counts')::bool as res"
+                .to_string(),
+        )
+        .await?;
+        if !counts {
+            reporter.message(&format!(
+                "can not tell whether something holds back the cleanup of {}, which needs \
+                 Postgres 15 or later with track_counts on; watch its size while this runs",
+                self.blocks
+            ));
+        }
+        Ok(counts)
+    }
+
+    /// If the VACUUM that just ended left more dead rows than the `rewritten`
+    /// rows we made dead since the VACUUM before, something holds back its
+    /// cleanup; say what to look for
+    async fn held_back(
+        &self,
+        conn: &mut AsyncPgConnection,
+        before: &RowStats,
+        rewritten: u64,
+    ) -> Result<Option<String>, StoreError> {
+        let after = self.row_stats(conn).await?;
+        // Others' counts can reach the server after VACUUM counted what it
+        // left, so leave out the rows they changed since it started
+        let others = after.changed.saturating_sub(before.changed).max(0);
+        let left = after.dead.saturating_sub(others).max(0) as u64;
+        if left <= rewritten {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "VACUUM could not remove {left} dead rows from {}, more than the {rewritten} blocks \
+             we rewrote since the VACUUM before, so something holds back its cleanup: a \
+             long-running transaction (see backend_xmin in pg_stat_activity), a replication \
+             slot (pg_replication_slots), a prepared transaction (pg_prepared_xacts) or a \
+             replica with hot_standby_feedback",
+            self.blocks
+        )))
+    }
+
+    /// What the statistics say about the rows of the blocks table
+    async fn row_stats(&self, conn: &mut AsyncPgConnection) -> Result<RowStats, StoreError> {
+        let stats = sql_query(format!(
+            "select coalesce(n_tup_upd + n_tup_del, 0)::int8 as changed,
+                    coalesce(n_dead_tup, 0)::int8 as dead
+               from pg_stat_all_tables where relid = '{}'::regclass",
+            self.blocks
+        ))
+        .get_result::<RowStats>(conn)
+        .await?;
+        Ok(stats)
+    }
+
+    async fn wait_for_replicas(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(), StoreError> {
+        let mut lag = catalog::replication_lag(conn).await?;
+        if lag > copy::MAX_REPLICATION_LAG {
+            while lag > copy::ACCEPTABLE_REPLICATION_LAG {
+                reporter.paused(&CompressBlocksPause::ReplicaLag(lag))?;
+                tokio::time::sleep(copy::REPLICATION_SLEEP).await;
+                lag = catalog::replication_lag(conn).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make sure the pool has every connection the run needs. With fewer, getting
+    /// one waits without end for a permit, and then fails once it waited longer than
+    /// GRAPH_STORE_CONNECTION_TIMEOUT for a connection, which marks the pool unavailable
+    fn check_pool(&self, jobs: usize) -> Result<(), StoreError> {
+        let needed = CompressBlocksRequest::connections_for(jobs);
+        let size = self.pool.max_size()?;
+        if size >= needed {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "running {jobs} jobs needs {needed} connections, but the connection pool for {} \
+             has only {size}; raise graphman's --pool-size to {needed} or more, or, with \
+             --pool-size 0, the pool_size of its shard in the configuration",
+            self.blocks
+        )
+        .into())
+    }
+
+    fn worker_sessions(&self) -> MutexGuard<'_, Vec<Session>> {
+        self.workers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Rewrite the blocks from where the run stands, in batches that
+    /// `req.jobs` workers write at once, each on a connection of its own. The
+    /// progress we save never passes a batch that has not been written
+    async fn rewrite_all(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &mut State,
+        pace: &mut Pace,
+    ) -> Result<(), StoreError> {
+        let workers = match self.open_workers(conn, req.jobs.max(1), reporter).await {
+            Ok(workers) => workers,
+            Err(e) => {
+                self.worker_sessions().clear();
+                return Err(e);
+            }
+        };
+        let (events, received) = mpsc::unbounded_channel();
+        let mut jobs = Vec::new();
+        let mut runs = Vec::new();
+        for (worker, worker_conn) in workers.into_iter().enumerate() {
+            let (job, next_job) = mpsc::channel(1);
+            jobs.push(job);
+            runs.push(self.work(
+                worker,
+                worker_conn,
+                next_job,
+                events.clone(),
+                req.compression,
+                state.counts_dead_rows,
+            ));
+        }
+        drop(events);
+        let handed_out = self.hand_out(conn, reporter, state, pace, jobs, received);
+        let (res, _) = join(handed_out, join_all(runs)).await;
+        self.worker_sessions().clear();
+        res
+    }
+
+    /// Open a connection for each of `jobs` workers that acts like `conn`: it
+    /// runs as the same role and waits as briefly for locks, and the server
+    /// stops what it does once we are gone
+    async fn open_workers(
+        &self,
+        conn: &mut AsyncPgConnection,
+        jobs: usize,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<Vec<CloseOnDrop>, StoreError> {
+        let role = text(
+            conn,
+            "select case when current_user = session_user then ''
+                         else current_user::text end as res"
+                .to_string(),
+        )
+        .await?;
+        let mut setup = format!("set lock_timeout = {}", LOCK_TIMEOUT.as_millis());
+        if !role.is_empty() {
+            setup.push_str(&format!("; set role \"{role}\""));
+        }
+        let check = format!(
+            "set client_connection_check_interval = {}",
+            CLIENT_CHECK_INTERVAL.as_millis()
+        );
+        let mut check_failed = None;
+        let mut workers = Vec::with_capacity(jobs);
+        for _ in 0..jobs {
+            let mut worker = CloseOnDrop(Some(self.pool.get_permitted().await?));
+            worker.get().batch_execute(&setup).await?;
+            if let Err(e) = worker.get().batch_execute(&check).await {
+                check_failed = Some(e);
+            }
+            let session = sql_query(
+                "select pid, (extract(epoch from backend_start) * 1000000)::int8 as started
+                   from pg_stat_activity where pid = pg_backend_pid()",
+            )
+            .get_result::<Session>(worker.get())
+            .await?;
+            self.worker_sessions().push(session);
+            workers.push(worker);
+        }
+        if let Some(e) = check_failed {
+            reporter.message(&format!(
+                "the server can not stop our workers by itself if this process dies, since \
+                 setting client_connection_check_interval failed: {e}"
+            ));
+        }
+        Ok(workers)
+    }
+
+    /// Write the batches that `jobs` hands us on `conn` until there are no
+    /// more, and tell the run about each through `events`
+    async fn work(
+        &self,
+        worker: usize,
+        mut conn: CloseOnDrop,
+        mut jobs: mpsc::Receiver<(i64, i64)>,
+        events: mpsc::UnboundedSender<Event>,
+        compression: BlockCompression,
+        flush_stats: bool,
+    ) {
+        let mut reporter = WorkerReporter {
+            events: events.clone(),
+            logger: self.logger.clone(),
+        };
+        while let Some((first, last)) = jobs.recv().await {
+            let batch = Batch::Numbers { first, last };
+            let mut res = self
+                .rewrite(conn.get(), compression, &mut reporter, &batch)
+                .await;
+            // VACUUM counts the dead rows it leaves as it ends, and by then
+            // needs to know about every row we made dead
+            if flush_stats && res.is_ok() {
+                let flushed = sql_query("select pg_stat_force_next_flush()")
+                    .execute(conn.get())
+                    .await;
+                if let Err(e) = flushed {
+                    res = Err(e.into());
+                }
+            }
+            if events.send(Event::Done { worker, first, res }).is_err() {
+                break;
+            }
+        }
+        // Our settings must not reach whoever would get the connection next
+        conn.close();
+    }
+
+    /// Hand out batches in order of block number to the workers behind `jobs`,
+    /// with no more batches past the saved progress than there are workers.
+    /// Once VACUUM is due, wait for the batches handed out and then run it
+    async fn hand_out(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &mut State,
+        pace: &mut Pace,
+        jobs: Vec<mpsc::Sender<(i64, i64)>>,
+        mut events: mpsc::UnboundedReceiver<Event>,
+    ) -> Result<(), StoreError> {
+        let mut idle: Vec<usize> = (0..jobs.len()).rev().collect();
+        let mut batches = Batches::default();
+        let mut next = state.progress.next_block;
+        let mut more = true;
+        let mut error = None;
+        loop {
+            while more
+                && error.is_none()
+                && batches.len() < jobs.len()
+                && state.since_vacuum < state.vacuum_every
+                && let Some(&worker) = idle.last()
+            {
+                self.wait_until_clear(conn, reporter).await?;
+                self.pause_for_wal(conn, pace, state).await?;
+                let size = pace.batch_size();
+                let to = state.progress.last_block;
+                let Some((first, last)) = self.next_batch(conn, next, to, size).await? else {
+                    more = false;
+                    break;
+                };
+                jobs[worker]
+                    .send((first, last))
+                    .await
+                    .map_err(|_| anyhow!("worker {worker} stopped"))?;
+                idle.pop();
+                batches.running.insert(first, (last, size));
+                next = last + 1;
+            }
+            if idle.len() == jobs.len() {
+                if let Some(e) = error {
+                    return Err(e);
+                }
+                if state.since_vacuum >= state.vacuum_every {
+                    self.vacuum_if_due(conn, reporter, pace, state).await?;
+                    continue;
+                }
+                return Ok(());
+            }
+
+            let event = events
+                .recv()
+                .await
+                .ok_or_else(|| anyhow!("every worker stopped while it wrote a batch"))?;
+            match event {
+                Event::Message(msg) => reporter.message(&msg),
+                Event::Step(step, seen) => {
+                    // A worker that stopped waiting has no use for the answer
+                    let _ = seen.send(reporter.reached(step).await);
+                }
+                Event::Done { worker, first, res } => {
+                    idle.push(worker);
+                    let Some((_, size)) = batches.running.remove(&first) else {
+                        return Err(
+                            anyhow!("worker {worker} wrote a batch it was not given").into()
+                        );
+                    };
+                    match res {
+                        Ok(done) => {
+                            pace.adapt(size, done.elapsed);
+                            state.wrote(&done);
+                            batches.written.insert(first, done);
+                        }
+                        Err(e) => {
+                            batches.failed = Some(batches.failed.map_or(first, |f| f.min(first)));
+                            // Only the first error ends the run, so say what the
+                            // others were
+                            match &error {
+                                None => error = Some(e),
+                                Some(_) => reporter.message(&format!(
+                                    "writing the batch from block {first} on failed, too: {e}"
+                                )),
+                            }
+                        }
+                    }
+                    self.save(conn, reporter, state, &mut batches, next).await?;
+                }
+            }
+        }
+    }
+
+    /// Save the progress of the batches written before the first that still
+    /// runs or failed, with the blocks they need to try again
+    async fn save(
+        &self,
+        conn: &mut AsyncPgConnection,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &mut State,
+        batches: &mut Batches,
+        next: i64,
+    ) -> Result<(), StoreError> {
+        let up_to = batches.written_up_to(next);
+        if up_to <= state.progress.next_block {
+            reporter.progress(&state.progress);
+            return Ok(());
+        }
+        let mut failed = 0;
+        for done in batches.take_before(up_to) {
+            state.retry.extend(done.retry);
+            failed += done.failed;
+        }
+        state.progress.next_block = up_to;
+        state.progress.retry = state.retry.len();
+        state.progress.failed += failed;
+        self.save_progress(conn, state, failed).await?;
+        reporter.progress(&state.progress);
+        reporter
+            .reached(CompressBlocksStep::Written { next_block: up_to })
+            .await
+    }
+
+    /// Save how far the run got, which blocks it needs to try again and how
+    /// much it rewrote since the last VACUUM, and count `failed` more blocks
+    /// that could not be converted
+    async fn save_progress(
+        &self,
+        conn: &mut AsyncPgConnection,
+        state: &State,
+        failed: usize,
+    ) -> Result<(), StoreError> {
+        sql_query(format!(
+            "update {} set next_block = $1, retry = $2, failed = failed + $3,
+                    since_vacuum = $5, rows_since_vacuum = $6
+              where namespace = $4",
+            self.progress
+        ))
+        .bind::<BigInt, _>(state.progress.next_block)
+        .bind::<Array<Bytea>, _>(&state.retry)
+        .bind::<BigInt, _>(failed as i64)
+        .bind::<Text, _>(&self.nsp)
+        .bind::<BigInt, _>(state.since_vacuum as i64)
+        .bind::<BigInt, _>(state.rows_since_vacuum as i64)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Save how much the run rewrote since the last VACUUM, so that running
+    /// the command again after a stop still runs VACUUM in time
+    async fn save_since_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        state: &State,
+    ) -> Result<(), StoreError> {
+        sql_query(format!(
+            "update {} set since_vacuum = $1, rows_since_vacuum = $2 where namespace = $3",
+            self.progress
+        ))
+        .bind::<BigInt, _>(state.since_vacuum as i64)
+        .bind::<BigInt, _>(state.rows_since_vacuum as i64)
+        .bind::<Text, _>(&self.nsp)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Pause as long as it takes to keep the server's WAL within our limit,
+    /// and count the WAL it wrote since we last looked
+    async fn pause_for_wal(
+        &self,
+        conn: &mut AsyncPgConnection,
+        pace: &mut Pace,
+        state: &mut State,
+    ) -> Result<(), StoreError> {
+        let pause = self.meter_wal(conn, pace, state).await?;
+        tokio::time::sleep(pause).await;
+        Ok(())
+    }
+
+    /// Count the WAL the server wrote since we last looked, and return how
+    /// long to pause to keep it within our limit
+    async fn meter_wal(
+        &self,
+        conn: &mut AsyncPgConnection,
+        pace: &mut Pace,
+        state: &mut State,
+    ) -> Result<Duration, StoreError> {
+        let lsn = self.wal_lsn(conn).await?;
+        let (written, pause) = pace.wal(Instant::now(), lsn);
+        state.progress.wal_bytes += written;
+        Ok(pause)
+    }
+
+    /// Stop what our workers still do, for when the work that drove them was
+    /// dropped, which closed their connections, and wait until their sessions
+    /// have ended
+    async fn cancel_dropped_workers(&self) -> Result<(), StoreError> {
+        let sessions = std::mem::take(&mut *self.worker_sessions());
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let pids: Vec<i32> = sessions.iter().map(|s| s.pid).collect();
+        let started: Vec<i64> = sessions.iter().map(|s| s.started).collect();
+        let ours = "from pg_stat_activity a
+                    join unnest($1::int4[], $2::int8[]) as w(pid, started)
+                      on a.pid = w.pid
+                     and (extract(epoch from a.backend_start) * 1000000)::int8 = w.started";
+        let mut conn = self.pool.get_permitted().await?;
+        sql_query(format!("select pg_cancel_backend(a.pid) {ours}"))
+            .bind::<Array<Integer>, _>(&pids)
+            .bind::<Array<BigInt>, _>(&started)
+            .execute(&mut conn)
+            .await?;
+        let start = Instant::now();
+        while sql_query(format!("select count(*) > 0 as running {ours}"))
+            .bind::<Array<Integer>, _>(&pids)
+            .bind::<Array<BigInt>, _>(&started)
+            .get_result::<Running>(&mut conn)
+            .await?
+            .running
+        {
+            if start.elapsed() > CANCEL_WAIT {
+                return Err(anyhow!(
+                    "the sessions of our workers ({pids:?}) did not end within {}s of \
+                     cancelling them",
+                    CANCEL_WAIT.as_secs()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    /// The numbers of the first and last of the next `size` blocks from `from`
+    /// to `to`, fewer if they take up more than `MAX_BATCH_BYTES`. Counting
+    /// blocks rather than numbers keeps batches full where numbers are sparse
+    async fn next_batch(
+        &self,
+        conn: &mut AsyncPgConnection,
+        from: i64,
+        to: i64,
+        size: i64,
+    ) -> Result<Option<(i64, i64)>, StoreError> {
+        #[derive(QueryableByName)]
+        struct Range {
+            #[diesel(sql_type = Nullable<BigInt>)]
+            first: Option<i64>,
+            #[diesel(sql_type = Nullable<BigInt>)]
+            last: Option<i64>,
+        }
+
+        let range = sql_query(format!(
+            "select min(number) as first, max(number) as last
+               from (select number,
+                            sum(size) over (order by number
+                                            rows between unbounded preceding
+                                                     and 1 preceding) as before
+                       from (select number,
+                                    pg_column_size(data)
+                                    + coalesce(pg_column_size({ZSTD}), 0) as size
+                               from {} where number between $1 and $2
+                              order by number limit $3) b) s
+              where coalesce(before, 0) < $4",
+            self.blocks
+        ))
+        .bind::<BigInt, _>(from)
+        .bind::<BigInt, _>(to)
+        .bind::<BigInt, _>(size)
+        .bind::<BigInt, _>(MAX_BATCH_BYTES)
+        .get_result::<Range>(conn)
+        .await?;
+        // A batch covers every block with the numbers in it
+        Ok(range.first.zip(range.last))
+    }
+
+    /// Read the blocks in `batch` with what we need to rewrite them with
+    /// `compression`
+    async fn read(
+        &self,
+        conn: &mut AsyncPgConnection,
+        batch: &Batch<'_>,
+        compression: BlockCompression,
+    ) -> Result<Vec<BlockRow>, StoreError> {
+        // Compressing a block replaces `data_zstd`, and we therefore only
+        // need it to uncompress blocks
+        let data_zstd = match compression {
+            BlockCompression::Zstd(_) => "null::bytea",
+            BlockCompression::None => ZSTD,
+        };
+        let select = format!(
+            "select hash, number, xmin::text as xmin, data, {data_zstd} as data_zstd,
+                    (pg_column_size(data) + coalesce(pg_column_size({ZSTD}), 0))::int8 as size
+               from {}",
+            self.blocks
+        );
+        let rows = match batch {
+            Batch::Numbers { first, last } => {
+                sql_query(format!("{select} where number between $1 and $2"))
+                    .bind::<BigInt, _>(first)
+                    .bind::<BigInt, _>(last)
+                    .load::<BlockRow>(conn)
+                    .await?
+            }
+            Batch::Hashes(hashes) => {
+                sql_query(format!("{select} where hash = any($1)"))
+                    .bind::<Array<Bytea>, _>(hashes)
+                    .load::<BlockRow>(conn)
+                    .await?
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Rewrite the blocks in `batch` with `compression`
+    async fn rewrite(
+        &self,
+        conn: &mut AsyncPgConnection,
+        compression: BlockCompression,
+        reporter: &mut dyn CompressBlocksReporter,
+        batch: &Batch<'_>,
+    ) -> Result<Done, StoreError> {
+        let start = Instant::now();
+        let rows = self.read(conn, batch, compression).await?;
+        // A worker waits here until the run has time for it, which says
+        // nothing about how big the next batch can be
+        let mut waited = Duration::ZERO;
+        if let Batch::Numbers { first, last } = batch {
+            let asked = Instant::now();
+            reporter
+                .reached(CompressBlocksStep::Read {
+                    first: *first,
+                    last: *last,
+                })
+                .await?;
+            waited = asked.elapsed();
+        }
+        let (rewrites, failed) = Self::plan(rows, compression, reporter).await?;
+        let mut done = self.write(conn, rewrites, failed).await?;
+        done.elapsed = start.elapsed().saturating_sub(waited);
+        Ok(done)
+    }
+
+    /// Work out how to rewrite `rows`. Compressing blocks can take a while,
+    /// and we therefore do that on another thread
+    async fn plan(
+        rows: Vec<BlockRow>,
+        compression: BlockCompression,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<(Vec<Rewrite>, usize), StoreError> {
+        let (rewrites, problems) = graph::spawn_blocking_allow_panic(move || {
+            let mut rewrites = Vec::new();
+            let mut problems = Vec::new();
+            for row in rows {
+                let number = row.number;
+                match row.rewrite(compression) {
+                    Ok(Some(rewrite)) => rewrites.push(rewrite),
+                    Ok(None) => {}
+                    Err(e) => problems.push(format!("left block {number} as it was: {e:#}")),
+                }
+            }
+            (rewrites, problems)
+        })
+        .await
+        .map_err(|e| anyhow!("compressing blocks panicked: {e}"))?;
+        for problem in &problems {
+            reporter.message(problem);
+        }
+        Ok((rewrites, problems.len()))
+    }
+
+    /// Write `rewrites` in one short transaction without waiting for row locks,
+    /// changing only rows nobody changed since we read them. Rows we could not
+    /// write need to be tried again
+    async fn write(
+        &self,
+        conn: &mut AsyncPgConnection,
+        rewrites: Vec<Rewrite>,
+        failed: usize,
+    ) -> Result<Done, StoreError> {
+        #[derive(QueryableByName)]
+        struct Updated {
+            #[diesel(sql_type = Bytea)]
+            hash: Vec<u8>,
+            #[diesel(sql_type = BigInt)]
+            size: i64,
+        }
+
+        conn.transaction::<_, StoreError, _>(async |conn| {
+            let hashes: Vec<&[u8]> = rewrites.iter().map(|r| r.hash.as_slice()).collect();
+            let locked: HashSet<Vec<u8>> = if hashes.is_empty() {
+                HashSet::new()
+            } else {
+                sql_query(format!(
+                    "select hash from {} where hash = any($1) for update skip locked",
+                    self.blocks
+                ))
+                .bind::<Array<Bytea>, _>(&hashes)
+                .load::<Hash>(conn)
+                .await?
+                .into_iter()
+                .map(|h| h.hash)
+                .collect()
+            };
+
+            let mut done = Done {
+                failed,
+                ..Default::default()
+            };
+            let mut old_sizes = std::collections::HashMap::new();
+            let mut hashes = Vec::new();
+            let mut xmins = Vec::new();
+            let mut datas = Vec::new();
+            let mut data_zstds = Vec::new();
+            let mut not_written = HashSet::new();
+            for rewrite in rewrites {
+                not_written.insert(rewrite.hash.clone());
+                if !locked.contains(&rewrite.hash) {
+                    continue;
+                }
+                old_sizes.insert(rewrite.hash.clone(), rewrite.old_size);
+                hashes.push(rewrite.hash);
+                xmins.push(rewrite.xmin);
+                datas.push(rewrite.data);
+                data_zstds.push(rewrite.data_zstd);
+            }
+            let updated = if hashes.is_empty() {
+                Vec::new()
+            } else {
+                sql_query(format!(
+                    "update {blocks} b
+                        set data = coalesce(v.data, b.data), {ZSTD} = v.data_zstd
+                       from unnest($1, $2, $3, $4) as v(hash, xmin, data, data_zstd)
+                      where b.hash = v.hash and b.xmin = v.xmin::xid
+                     returning b.hash",
+                    blocks = self.blocks
+                ))
+                .bind::<Array<Bytea>, _>(&hashes)
+                .bind::<Array<Text>, _>(&xmins)
+                .bind::<Array<Nullable<Jsonb>>, _>(&datas)
+                .bind::<Array<Nullable<Bytea>>, _>(&data_zstds)
+                .load::<Hash>(conn)
+                .await?
+            };
+            // `returning` shows the new values before Postgres compresses
+            // them or moves them out of line, so read their size afterwards
+            let updated: Vec<Vec<u8>> = updated.into_iter().map(|h| h.hash).collect();
+            let updated = if updated.is_empty() {
+                Vec::new()
+            } else {
+                sql_query(format!(
+                    "select hash,
+                            (pg_column_size(data)
+                             + coalesce(pg_column_size({ZSTD}), 0))::int8 as size
+                       from {} where hash = any($1)",
+                    self.blocks
+                ))
+                .bind::<Array<Bytea>, _>(&updated)
+                .load::<Updated>(conn)
+                .await?
+            };
+            for row in updated {
+                not_written.remove(&row.hash);
+                done.blocks += 1;
+                done.old_bytes += old_sizes.get(&row.hash).copied().unwrap_or(0);
+                done.new_bytes += row.size as u64;
+            }
+
+            // Blocks that were deleted since we read them need no retry
+            let not_written: Vec<_> = not_written.into_iter().collect();
+            if !not_written.is_empty() {
+                done.retry = sql_query(format!(
+                    "select hash from {} where hash = any($1)",
+                    self.blocks
+                ))
+                .bind::<Array<Bytea>, _>(&not_written)
+                .load::<Hash>(conn)
+                .await?
+                .into_iter()
+                .map(|h| h.hash)
+                .collect();
+            }
+            Ok(done)
+        })
+        .await
+    }
+
+    /// Try again to rewrite the blocks that were locked or changed, and give
+    /// up on those that still are after a few attempts
+    async fn retry(
+        &self,
+        conn: &mut AsyncPgConnection,
+        req: &CompressBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+        state: &mut State,
+        pace: &mut Pace,
+    ) -> Result<(), StoreError> {
+        for attempt in 1..=RETRY_ATTEMPTS {
+            if state.retry.is_empty() {
+                return Ok(());
+            }
+            if attempt > 1 {
+                tokio::time::sleep(RETRY_INTERVAL).await;
+            }
+            reporter.message(&format!(
+                "trying again to rewrite {} blocks that were locked or changed",
+                state.retry.len()
+            ));
+            reporter
+                .reached(CompressBlocksStep::Retry {
+                    attempt,
+                    blocks: state.retry.len(),
+                })
+                .await?;
+            let hashes = state.retry.clone();
+            for hashes in hashes.chunks(RETRY_BATCH_SIZE) {
+                self.wait_until_clear(conn, reporter).await?;
+                let batch = Batch::Hashes(hashes);
+                let done = self
+                    .rewrite(conn, req.compression, reporter, &batch)
+                    .await?;
+                state.wrote(&done);
+                // Blocks we tried leave the list unless they need another try
+                let tried: HashSet<&Vec<u8>> = hashes.iter().collect();
+                state.retry.retain(|hash| !tried.contains(hash));
+                state.retry.extend(done.retry);
+                state.progress.retry = state.retry.len();
+                state.progress.failed += done.failed;
+                self.save_progress(conn, state, done.failed).await?;
+                reporter.progress(&state.progress);
+                self.pause_for_wal(conn, pace, state).await?;
+                self.vacuum_if_due(conn, reporter, pace, state).await?;
+            }
+        }
+
+        if !state.retry.is_empty() {
+            let skipped = state.retry.len();
+            reporter.message(&format!(
+                "left {skipped} blocks as they were since they were locked or changed \
+                 each time we tried to rewrite them; run this again to rewrite them"
+            ));
+            sql_query(format!(
+                "update {} set retry = '{{}}', skipped = $1 where namespace = $2",
+                self.progress
+            ))
+            .bind::<BigInt, _>(skipped as i64)
+            .bind::<Text, _>(&self.nsp)
+            .execute(conn)
+            .await?;
+            state.retry.clear();
+            state.progress.retry = 0;
+            state.progress.skipped = skipped;
+            reporter.progress(&state.progress);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use json::json;
+
+    #[test]
+    fn vacuum_every_is_50_gb_unless_the_toast_index_is_bigger() {
+        assert_eq!(default_vacuum_every(0), 50_000_000_000);
+        assert_eq!(default_vacuum_every(6_400_000_000), 50_000_000_000);
+        assert_eq!(default_vacuum_every(80_000_000_000), 80_000_000_000);
+    }
+
+    fn row(data: json::Value, data_zstd: Option<Vec<u8>>) -> BlockRow {
+        BlockRow {
+            hash: vec![1],
+            number: 1,
+            xmin: "7".to_string(),
+            data,
+            data_zstd,
+            size: 100,
+        }
+    }
+
+    fn uncompress(bytes: &[u8]) -> json::Value {
+        json::from_slice(&decompress(bytes).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn rewrite_compresses_blocks() {
+        let compression = BlockCompression::Zstd(1);
+        let block = json!({ "block": { "timestamp": "0x1" }, "transaction_receipts": [] });
+
+        // Outdated compressed data is replaced
+        let rewrite = row(block.clone(), Some(vec![1, 2, 3]))
+            .rewrite(compression)
+            .unwrap()
+            .unwrap();
+        assert!(is_placeholder(rewrite.data.as_ref().unwrap()));
+        assert_eq!(block, uncompress(rewrite.data_zstd.as_ref().unwrap()));
+        assert_eq!(("7", 100), (rewrite.xmin.as_str(), rewrite.old_size));
+
+        // Compressed blocks stay as they are, even with another level
+        let compressed = row(rewrite.data.unwrap(), rewrite.data_zstd);
+        assert_eq!(None, compressed.rewrite(BlockCompression::Zstd(9)).unwrap());
+
+        // Blocks without a timestamp are left alone
+        let block = json!({ "block": { "number": "0x1" } });
+        assert_eq!(None, row(block, None).rewrite(compression).unwrap());
+    }
+
+    #[test]
+    fn rewrite_uncompresses_blocks() {
+        let block = json!({ "block": { "timestamp": "0x1" }, "transaction_receipts": [] });
+        let (placeholder, bytes) = BlockCompression::Zstd(1).encode(&block).unwrap().unwrap();
+
+        let rewrite = row(placeholder.clone(), Some(bytes))
+            .rewrite(BlockCompression::None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (Some(block.clone()), None),
+            (rewrite.data, rewrite.data_zstd)
+        );
+
+        // Outdated compressed data is removed, and the block kept
+        let rewrite = row(block.clone(), Some(vec![1, 2, 3]))
+            .rewrite(BlockCompression::None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((None, None), (rewrite.data, rewrite.data_zstd));
+
+        // Uncompressed blocks stay as they are
+        assert_eq!(
+            None,
+            row(block, None).rewrite(BlockCompression::None).unwrap()
+        );
+
+        // Damaged blocks are left as they are
+        row(placeholder.clone(), Some(vec![1, 2, 3]))
+            .rewrite(BlockCompression::None)
+            .unwrap_err();
+        row(placeholder, None)
+            .rewrite(BlockCompression::None)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn pace_by_wal() {
+        const MB: u64 = 1_000_000;
+        let secs = Duration::from_secs_f64;
+        let start = Instant::now();
+        let at = |s: f64| start + secs(s);
+
+        let mut pace = Pace::new(20 * MB);
+        // The first look only tells us where the WAL is
+        assert_eq!((0, Duration::ZERO), pace.wal(at(0.0), 100 * MB));
+        // Writing 40 MB of WAL in 0.5s needs a pause of 1.5s for 20 MB/s
+        assert_eq!((40 * MB, secs(1.5)), pace.wal(at(0.5), 140 * MB));
+        // After that pause, writing less than the limit needs no pause
+        assert_eq!((0, Duration::ZERO), pace.wal(at(2.0), 140 * MB));
+        assert_eq!((10 * MB, Duration::ZERO), pace.wal(at(3.0), 150 * MB));
+        // Writing nothing for a while does not allow writing more later
+        assert_eq!((0, Duration::ZERO), pace.wal(at(100.0), 150 * MB));
+        assert_eq!((40 * MB, secs(1.5)), pace.wal(at(100.5), 190 * MB));
+
+        let adapt = |pace: &mut Pace, elapsed| pace.adapt(pace.batch_size(), elapsed);
+        assert_eq!(INITIAL_BATCH_SIZE, pace.batch_size());
+        adapt(&mut pace, secs(0.5));
+        assert_eq!(2 * INITIAL_BATCH_SIZE, pace.batch_size());
+        adapt(&mut pace, secs(1.0));
+        assert_eq!(2 * INITIAL_BATCH_SIZE, pace.batch_size());
+        // Slow batches get smaller, but never empty
+        adapt(&mut pace, secs(4.0));
+        assert_eq!(INITIAL_BATCH_SIZE / 2, pace.batch_size());
+        for _ in 0..10 {
+            adapt(&mut pace, secs(100.0));
+        }
+        assert_eq!(1, pace.batch_size());
+        // Fast batches get bigger, but no bigger than the maximum
+        for _ in 0..20 {
+            adapt(&mut pace, secs(0.001));
+        }
+        assert_eq!(MAX_BATCH_SIZE, pace.batch_size());
+    }
+
+    #[test]
+    fn batch_size_settles_with_several_jobs() {
+        // Hand out batches to 4 workers like the run does, where a batch takes
+        // 5ms plus 1ms per block, and finish them in the order they end
+        let ms = |n: i64| Duration::from_millis(n as u64);
+        let mut pace = Pace::new(u64::MAX);
+        let mut now = Duration::ZERO;
+        // When each running batch started, and its size
+        let mut running: Vec<(Duration, i64)> = Vec::new();
+        let mut took = Vec::new();
+        for _ in 0..400 {
+            while running.len() < 4 {
+                running.push((now, pace.batch_size()));
+            }
+            let ends = |(start, size): &(Duration, i64)| *start + ms(5 + size);
+            let first = (0..running.len())
+                .min_by_key(|i| ends(&running[*i]))
+                .unwrap();
+            let (start, size) = running.remove(first);
+            now = start + ms(5 + size);
+            pace.adapt(size, now - start);
+            took.push(now - start);
+        }
+        // Once settled, every batch takes about the 1s we aim for
+        for elapsed in &took[200..] {
+            assert!(
+                (ms(800)..=ms(1250)).contains(elapsed),
+                "{elapsed:?} in {:?}",
+                &took[200..]
+            );
+        }
+    }
+
+    #[test]
+    fn save_progress_up_to_the_first_unwritten_batch() {
+        let mut batches = Batches::default();
+        batches.running.insert(10, (19, 10));
+        batches.written.insert(20, Done::default());
+        batches.running.insert(30, (39, 10));
+        // Nothing before the batch that still runs
+        assert_eq!(10, batches.written_up_to(40));
+        assert_eq!(0, batches.take_before(10).len());
+        assert_eq!(3, batches.len());
+        // Up to the next batch that runs once it is written
+        batches.running.remove(&10);
+        assert_eq!(30, batches.written_up_to(40));
+        assert_eq!(1, batches.take_before(30).len());
+        // A batch that failed stops the progress for good
+        batches.running.remove(&30);
+        batches.failed = Some(30);
+        assert_eq!(30, batches.written_up_to(40));
+        batches.failed = None;
+        assert_eq!(40, batches.written_up_to(40));
+        assert_eq!(0, batches.len());
+    }
+
+    #[test]
+    fn lock_id_is_number_of_chain() {
+        assert_eq!(17, lock_id("chain17").unwrap());
+        lock_id("public").unwrap_err();
+    }
+}
