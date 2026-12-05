@@ -28,8 +28,9 @@ use graph_node::{
     MetricsContext, manager::deployment::DeploymentSearch, store_builder::StoreBuilder,
 };
 use graph_store_postgres::{
-    BlockStore, ChainStore, ConnectionPool, NotificationSender, PRIMARY_SHARD, PoolCoordinator,
-    Shard, Store, SubgraphStore, SubscriptionManager,
+    BlockCompression, BlockStore, ChainStore, CompressBlocksRequest, ConnectionPool,
+    NotificationSender, PRIMARY_SHARD, PoolCoordinator, Shard, Store, SubgraphStore,
+    SubscriptionManager,
 };
 use itertools::Itertools;
 use lazy_static::lazy_static;
@@ -374,6 +375,18 @@ impl Command {
     fn use_configured_pool_size(&self) -> bool {
         matches!(self, Command::Config(_))
     }
+
+    /// How many connections to a shard the command uses at once, if that is
+    /// more than one
+    fn connections_needed(&self) -> Option<u32> {
+        match self {
+            Command::Chain(ChainCommand::CompressBlocks {
+                method: CompressBlocksCommand::Run { jobs, .. },
+                ..
+            }) => Some(CompressBlocksRequest::connections_for(*jobs as usize) as u32),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -555,6 +568,18 @@ pub enum ChainCommand {
         force: bool,
     },
 
+    /// Compress blocks that are already in the block cache
+    ///
+    /// This can be run while the chain is in use. All nodes must be able to
+    /// read compressed blocks
+    CompressBlocks {
+        /// Chain name (must be an existing chain, see 'chain list')
+        #[clap(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        chain_name: String,
+        #[clap(subcommand)]
+        method: CompressBlocksCommand,
+    },
+
     /// Update the genesis block hash for a chain
     UpdateGenesis {
         #[clap(long, short)]
@@ -596,6 +621,31 @@ pub enum ChainCommand {
         /// The block number to ingest
         number: BlockNumber,
     },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CompressBlocksCommand {
+    /// Rewrite the blocks with the given compression, or continue a run that
+    /// did not finish
+    Run {
+        /// How to store the blocks, see 'block_compression' in config.md;
+        /// 'none' uncompresses blocks
+        #[clap(long, default_value = "zstd:1")]
+        compression: BlockCompression,
+        /// How many MB of WAL to write per second at most
+        #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
+        max_rate: u64,
+        /// Run VACUUM after rewriting this many GB of blocks. By default 50,
+        /// or the size of the index of the TOAST table if that is bigger
+        #[clap(long, value_parser = clap::value_parser!(u64).range(1..))]
+        vacuum_every: Option<u64>,
+        /// How many batches to write at once, each on a connection of its own;
+        /// --pool-size is raised to make room for them
+        #[clap(long, default_value = "4", value_parser = clap::value_parser!(u64).range(1..=1000))]
+        jobs: u64,
+    },
+    /// Show how far the last run got
+    Status,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -1153,12 +1203,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut config = Cfg::load(&logger, &opt.clone().into()).context("Configuration error")?;
-    if opt.pool_size > 0 && !opt.cmd.use_configured_pool_size() {
-        // Override pool size from configuration
+    if let Some(pool_size) = pool_size_override(opt.pool_size, &opt.cmd) {
+        if pool_size > opt.pool_size {
+            println!("raising --pool-size to {pool_size}, which this command needs");
+        }
         for shard in config.stores.values_mut() {
-            shard.pool_size = PoolSize::Fixed(opt.pool_size);
+            shard.pool_size = PoolSize::Fixed(pool_size);
             for replica in shard.replicas.values_mut() {
-                replica.pool_size = PoolSize::Fixed(opt.pool_size);
+                replica.pool_size = PoolSize::Fixed(pool_size);
             }
         }
     }
@@ -1539,6 +1591,20 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                CompressBlocks { chain_name, method } => {
+                    use CompressBlocksCommand::*;
+                    use commands::compress_blocks::{run, status};
+                    let chain_store = ctx.chain_store(&chain_name).await?;
+                    match method {
+                        Run {
+                            compression,
+                            max_rate,
+                            vacuum_every,
+                            jobs,
+                        } => run(chain_store, compression, max_rate, vacuum_every, jobs).await,
+                        Status => status(chain_store).await,
+                    }
+                }
                 Truncate { chain_name, force } => {
                     use commands::check_blocks::truncate;
                     let chain_store = ctx.chain_store(&chain_name).await?;
@@ -1804,6 +1870,18 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// The size that `--pool-size` gives every pool, raised to the connections the
+/// command uses at once, or `None` to keep the sizes in the configuration
+fn pool_size_override(pool_size: u32, cmd: &Command) -> Option<u32> {
+    if pool_size == 0 || cmd.use_configured_pool_size() {
+        return None;
+    }
+    Some(
+        cmd.connections_needed()
+            .map_or(pool_size, |needed| needed.max(pool_size)),
+    )
+}
+
 fn parse_duration_in_secs(s: &str) -> Result<Duration, ParseIntError> {
     Ok(Duration::from_secs(s.parse()?))
 }
@@ -1818,5 +1896,38 @@ fn make_deployment_selector(
         DeploymentSearch::Hash { hash, shard } => Subgraph { hash, shard },
         DeploymentSearch::All => All,
         DeploymentSearch::Deployment { namespace } => Schema(namespace),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pool size graphman uses when it is run with `args`
+    fn pool_size(args: &[&str]) -> Option<u32> {
+        let opt = Opt::try_parse_from(["graphman", "--config", "config.toml"].iter().chain(args))
+            .unwrap();
+        pool_size_override(opt.pool_size, &opt.cmd)
+    }
+
+    #[test]
+    fn compress_blocks_run_raises_the_pool_size() {
+        let run = ["chain", "compress-blocks", "mainnet", "run"];
+        let with = |extra: &[&'static str]| [&run[..], extra].concat();
+
+        // A connection for each of the 4 jobs by default, 1 for the run and
+        // 1 for VACUUM
+        assert_eq!(Some(6), pool_size(&run));
+        assert_eq!(Some(10), pool_size(&with(&["--jobs", "8"])));
+        assert_eq!(Some(3), pool_size(&with(&["--jobs", "1"])));
+        // A larger --pool-size stays, and 0 keeps the configured sizes
+        assert_eq!(
+            Some(20),
+            pool_size(&[&["--pool-size", "20"], &run[..]].concat())
+        );
+        assert_eq!(None, pool_size(&[&["--pool-size", "0"], &run[..]].concat()));
+        // Other commands get --pool-size as it is
+        let status = ["chain", "compress-blocks", "mainnet", "status"];
+        assert_eq!(Some(3), pool_size(&status));
     }
 }

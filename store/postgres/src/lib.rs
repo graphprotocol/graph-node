@@ -16,6 +16,7 @@ mod block_store;
 mod catalog;
 mod chain_head_listener;
 mod chain_store;
+mod compress_blocks;
 mod copy;
 mod deployment;
 mod deployment_store;
@@ -62,6 +63,10 @@ pub use self::block_store::primary::{add_chain, find_chain, update_chain_name};
 pub use self::block_store::{BlockStore, ChainStoreConfig};
 pub use self::chain_head_listener::ChainHeadUpdateListener;
 pub use self::chain_store::{ChainStore, ChainStoreMetrics, Storage};
+pub use self::compress_blocks::{
+    CompressBlocksPause, CompressBlocksProgress, CompressBlocksReporter, CompressBlocksRequest,
+    CompressBlocksStatus, CompressBlocksStep,
+};
 pub use self::detail::DeploymentDetail;
 pub use self::jobs::register as register_jobs;
 pub use self::notification_listener::NotificationSender;
