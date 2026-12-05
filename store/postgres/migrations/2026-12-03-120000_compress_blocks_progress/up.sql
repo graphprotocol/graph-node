@@ -12,5 +12,9 @@ create table public.compress_blocks_progress(
   -- blocks left as they were since they were locked or changed each time
   skipped      int8 not null default 0,
   -- blocks left as they were since they could not be converted
-  failed       int8 not null default 0
+  failed       int8 not null default 0,
+  -- bytes of blocks, in how many rows, rewritten since the last VACUUM, so
+  -- that a run that stopped is not forgotten
+  since_vacuum      int8 not null default 0,
+  rows_since_vacuum int8 not null default 0
 );
