@@ -1711,6 +1711,7 @@ impl BlocksCompressor {
             let held = self
                 .vacuum(conn, reporter, &mut pace, &mut state, false)
                 .await?;
+            self.save_since_vacuum(conn, &state).await?;
             if let Some(held) = held {
                 reporter.message(&format!(
                     "{held}; their space is reused once that is resolved and VACUUM runs again"
@@ -1807,7 +1808,9 @@ impl BlocksCompressor {
         if state.since_vacuum < state.vacuum_every {
             return Ok(());
         }
-        match self.vacuum(conn, reporter, pace, state, false).await? {
+        let held = self.vacuum(conn, reporter, pace, state, false).await?;
+        self.save_since_vacuum(conn, state).await?;
+        match held {
             None => Ok(()),
             Some(held) => Err(anyhow!(
                 "{held}. Stopped so that the table does not keep growing; every batch written \
@@ -1851,7 +1854,6 @@ impl BlocksCompressor {
                 state.since_vacuum = 0;
                 state.rows_since_vacuum = 0;
                 state.first_write = None;
-                self.save_since_vacuum(conn, state).await?;
                 reporter.message(&format!(
                     "ran VACUUM on {} in {}s",
                     self.blocks,
