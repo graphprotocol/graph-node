@@ -1913,9 +1913,12 @@ fn report_the_wal_of_the_whole_run() {
             return;
         };
         reset_compress_blocks(&store, &nsp).await;
-        add_blocks(&store, &nsp, 100, 200, 4_000).await;
+        // Enough blocks that their last VACUUM writes far more WAL than the
+        // total may be off by
+        add_blocks(&store, &nsp, 100, 1_000, 4_000).await;
         let lsn = async || {
-            let query = "select pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8::text as name";
+            let query =
+                "select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::int8::text as name";
             names(&store, query.to_string()).await[0]
                 .parse::<u64>()
                 .unwrap()
