@@ -3611,6 +3611,131 @@ fn shrink_as_an_owner_who_is_not_a_superuser() {
 }
 
 #[test]
+fn shrink_stops_once_moved_blocks_no_longer_fit() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Blocks of about 2 KB fill only 3 quarters of each TOAST page, so once
+        // VACUUM FULL packs them the table is as small as it gets, yet not
+        // within 10% of their size. The window covers all of it
+        add_blocks(&store, &nsp, 100, 2_000, 1_408).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        let before = toast_size(&store, &nsp).await;
+        assert!(10 * before.toast > 11 * before.live, "{before:?}");
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            window: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let after = toast_size(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        // It stops after its first batch of 10 blocks, which each take up
+        // less than a page
+        let said = reporter.messages.join("\n");
+        assert!(
+            after.toast <= before.toast + 10 * 8192,
+            "{before:?} {after:?} {report:?}\n{said}"
+        );
+        assert!(
+            said.contains("as small as moving blocks can make it"),
+            "{said}"
+        );
+    })
+}
+
+#[test]
+fn shrink_keeps_going_while_moved_blocks_fit() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the first half of the blocks leaves plenty of room at the
+        // start of the TOAST table once VACUUM runs, and moving the rest
+        // there 1 window at a time takes several rounds
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+        )
+        .await;
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        reset_compress_blocks(&store, &nsp).await;
+
+        let said = reporter.messages.join("\n");
+        assert!(report.done && report.rounds >= 3, "{report:?}\n{said}");
+    })
+}
+
+#[test]
+fn shrink_compresses_blocks_that_do_not_fit_in_front() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Blocks that get smaller as they move all move, although most of them
+        // do not fit into the space that deleting the first ones freed
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 160"),
+        )
+        .await;
+        let before = toast_size(&store, &nsp).await;
+        let req = ShrinkBlocksRequest {
+            window: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let after = toast_size(&store, &nsp).await;
+        let plain = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where number >= 100 and not coalesce((data->>'__zstd')::bool, false)"
+            ),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let said = reporter.messages.join("\n");
+        assert!(
+            plain.is_empty() && after.toast < before.toast,
+            "{} uncompressed {before:?} {after:?} {report:?}\n{said}",
+            plain.len()
+        );
+    })
+}
+
+#[test]
 fn only_the_owner_can_shrink_without_the_column() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {

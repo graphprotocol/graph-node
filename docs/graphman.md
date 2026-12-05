@@ -421,8 +421,9 @@ reused for new blocks.
 
 `shrink` gives the freed space back to the disk: it moves the blocks stored at the end of the table's TOAST table
 into free space nearer its start, as they are stored unless `--compression` says otherwise, and lets `VACUUM`
-cut off the empty end. It repeats that until the TOAST table
-is within about 10% of the size of the block data in it, or stops getting smaller. It needs Postgres 17 or later,
+cut off the empty end. It repeats that until the TOAST table is within about 10% of the size of the block data in
+it, stops getting smaller, or the blocks it moves no longer fit into free space in front of the others. It needs
+Postgres 17 or later,
 and needs to read the TOAST table, which a user who is not a superuser can only do after a superuser runs
 `grant usage on schema pg_toast to <user>`. While it works, it keeps a map from the data in the TOAST table to
 the blocks it belongs to in a temporary table, which goes away when it ends. The map takes up about 180 bytes

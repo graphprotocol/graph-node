@@ -1438,6 +1438,11 @@ impl BlocksCompressor {
             window / MB
         ));
 
+        // Rows that died before we started only make room for the blocks we
+        // move once VACUUM ran. What it can not remove yet is not ours, and the
+        // VACUUM after each round says what holds that back
+        self.vacuum(conn, reporter, &mut pace, &mut state, true)
+            .await?;
         self.map_chunks(conn).await?;
         let mut smallest = report.toast_before;
         let mut stalled = 0;
@@ -1467,7 +1472,8 @@ impl BlocksCompressor {
             if stalled > 0 {
                 self.map_chunks(conn).await?;
             }
-            unknown = self
+            let full;
+            (unknown, full) = self
                 .shrink_round(
                     conn,
                     reporter,
@@ -1504,6 +1510,16 @@ impl BlocksCompressor {
                 state.progress.blocks,
                 state.progress.wal_bytes / MB
             ));
+            if full {
+                reporter.message(&format!(
+                    "stopped since {name} is as small as moving blocks can make it: the blocks \
+                     we moved no longer fit into free space in front of the others. It takes up \
+                     {} MB for {} MB of blocks",
+                    after / MB,
+                    report.live / MB
+                ));
+                break;
+            }
         }
         report.toast_after = self.relation_size(conn, name).await?;
         report.blocks = state.progress.blocks;
@@ -1512,7 +1528,8 @@ impl BlocksCompressor {
     }
 
     /// Move the blocks whose data is in the last `window` bytes of the TOAST
-    /// table. Return how many values there belong to blocks we do not know
+    /// table. Return how many values there belong to blocks we do not know, and
+    /// whether we stopped since the blocks no longer fit in front of the others
     async fn shrink_round(
         &self,
         conn: &mut AsyncPgConnection,
@@ -1522,7 +1539,7 @@ impl BlocksCompressor {
         toast: &Toast,
         compression: Option<BlockCompression>,
         mut mapped: bool,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<(u64, bool), StoreError> {
         let Toast { name, page, window } = toast;
         let pages = self.relation_size(conn, name).await? / page;
         let mut first = pages.saturating_sub(shrink_window_pages(*window, *page, pages));
@@ -1562,6 +1579,14 @@ impl BlocksCompressor {
                 pace.adapt(size, done.elapsed);
                 state.wrote(&done);
                 state.progress.failed += done.failed;
+                // Blocks that did not get smaller yet went past where the table
+                // ended when the round began found no room in front of the
+                // others, and moving more of them only grows the table
+                if done.new_bytes >= done.old_bytes
+                    && self.moved_past(conn, name, pages, batch).await?
+                {
+                    return Ok((unknown, true));
+                }
                 self.pause_for_wal(conn, pace, state).await?;
                 if last_report.elapsed() >= SHRINK_REPORT_INTERVAL {
                     reporter.message(&format!(
@@ -1574,7 +1599,32 @@ impl BlocksCompressor {
             }
             first = end;
         }
-        Ok(unknown)
+        Ok((unknown, false))
+    }
+
+    /// Whether data of the blocks `hashes` is in page `end` of the TOAST
+    /// table or after it
+    async fn moved_past(
+        &self,
+        conn: &mut AsyncPgConnection,
+        toast: &str,
+        end: u64,
+        hashes: &[Vec<u8>],
+    ) -> Result<bool, StoreError> {
+        #[derive(QueryableByName)]
+        struct Res {
+            #[diesel(sql_type = Bool)]
+            res: bool,
+        }
+
+        let res = sql_query(format!(
+            "select exists(select 1 from {toast} t join {CHUNKS_TABLE} c on c.chunk_id = t.chunk_id
+                            where t.ctid >= '({end},0)'::tid and c.hash = any($1)) as res"
+        ))
+        .bind::<Array<Bytea>, _>(hashes)
+        .get_result::<Res>(conn)
+        .await?;
+        Ok(res.res)
     }
 
     async fn run_locked(
