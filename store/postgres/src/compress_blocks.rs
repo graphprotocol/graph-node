@@ -147,7 +147,12 @@ pub enum CompressBlocksPause {
     WalBacklog(Vec<String>),
     /// VACUUM could not clean up after us because of these sessions, slots,
     /// or prepared transactions
-    CleanupHeldBack { table: String, holders: Vec<String> },
+    CleanupHeldBack {
+        table: String,
+        holders: Vec<String>,
+        /// The role we run as, if it may not see all about some holders
+        hidden_from: Option<String>,
+    },
 }
 
 impl fmt::Display for CompressBlocksPause {
@@ -174,12 +179,26 @@ impl fmt::Display for CompressBlocksPause {
                 "too much WAL is waiting: {}; waiting for it to go down",
                 holders.join(", ")
             ),
-            CompressBlocksPause::CleanupHeldBack { table, holders } => write!(
-                f,
-                "VACUUM can not clean up {table} after us since these are older than \
-                 our writes: {}; waiting for them to finish",
-                holders.join(", ")
-            ),
+            CompressBlocksPause::CleanupHeldBack {
+                table,
+                holders,
+                hidden_from,
+            } => {
+                write!(
+                    f,
+                    "VACUUM can not clean up {table} after us since these are older than \
+                     our writes: {}; waiting for them to finish",
+                    holders.join(", ")
+                )?;
+                if let Some(role) = hidden_from {
+                    write!(
+                        f,
+                        ". {role} may not see the details shown as ?; grant \
+                         pg_read_all_stats to {role} to show them"
+                    )?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1676,30 +1695,33 @@ impl BlocksCompressor {
             return Ok(());
         };
         loop {
-            let holders = self.cleanup_holders(conn, xid).await?;
+            let (holders, hidden_from) = self.cleanup_holders(conn, xid).await?;
             if holders.is_empty() {
                 return Ok(());
             }
             reporter.paused(&CompressBlocksPause::CleanupHeldBack {
                 table: self.blocks.clone(),
                 holders,
+                hidden_from,
             })?;
             tokio::time::sleep(PAUSE_INTERVAL).await;
         }
     }
 
-    /// What keeps VACUUM from cleaning up after the transaction `xid`, leaving out
-    /// our own sessions, other VACUUMs, which hold nothing back for VACUUM, and
-    /// autovacuum, which has no user and whose ANALYZE is short
+    /// What keeps VACUUM from cleaning up after the transaction `xid`, other than our
+    /// sessions, VACUUMs, which hold nothing back, and autovacuum, whose ANALYZE is
+    /// short; and the role we run as, if it may not see all about those sessions
     async fn cleanup_holders(
         &self,
         conn: &mut AsyncPgConnection,
         xid: &str,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<(Vec<String>, Option<String>), StoreError> {
         #[derive(QueryableByName)]
         struct Holder {
             #[diesel(sql_type = Text)]
             what: String,
+            #[diesel(sql_type = Nullable<Text>)]
+            hidden_from: Option<String>,
         }
 
         let workers: Vec<i32> = self.worker_sessions().iter().map(|s| s.pid).collect();
@@ -1713,7 +1735,10 @@ impl BlocksCompressor {
                             transaction started %s)',
                            a.pid, coalesce(a.usename::text, '?'),
                            coalesce(a.application_name, '?'), coalesce(a.state, '?'),
-                           coalesce(a.xact_start::text, '?')) as what
+                           coalesce(a.xact_start::text, '?')) as what,
+                    case when not (pg_has_role(a.usesysid, 'USAGE')
+                                   or pg_has_role('pg_read_all_stats', 'USAGE'))
+                         then quote_ident(current_user) end as hidden_from
                from pg_stat_activity a, ours
               where a.pid <> pg_backend_pid() and a.pid <> $2 and a.pid <> all($3)
                 and (a.datid = (select oid from db) or a.datid is null)
@@ -1721,12 +1746,12 @@ impl BlocksCompressor {
                 and a.usesysid is not null
                 and greatest(age(a.backend_xmin), age(a.backend_xid)) >= ours.age
              union all
-             select format('replication slot %s', s.slot_name)
+             select format('replication slot %s', s.slot_name), null
                from pg_replication_slots s, ours
               where age(s.xmin) >= ours.age
              union all
              select format('prepared transaction %s (owner %s, prepared %s)',
-                           p.gid, p.owner, p.prepared)
+                           p.gid, p.owner, p.prepared), null
                from pg_prepared_xacts p, ours
               where p.database = current_database() and age(p.transaction) >= ours.age",
         )
@@ -1734,11 +1759,12 @@ impl BlocksCompressor {
         .bind::<Integer, _>(AtomicI32::load(&self.vacuum_pid, Ordering::SeqCst))
         .bind::<Array<Integer>, _>(workers)
         .load::<Holder>(conn)
-        .await?
-        .into_iter()
-        .map(|holder| holder.what)
-        .collect();
-        Ok(holders)
+        .await?;
+        let hidden_from = holders.iter().find_map(|holder| holder.hidden_from.clone());
+        Ok((
+            holders.into_iter().map(|holder| holder.what).collect(),
+            hidden_from,
+        ))
     }
 
     async fn wait_for_replicas(
@@ -1862,16 +1888,18 @@ impl BlocksCompressor {
         let mut workers = Vec::with_capacity(jobs);
         for _ in 0..jobs {
             let mut worker = CloseOnDrop(Some(self.pool.get_permitted().await?));
-            worker.get().batch_execute(&setup).await?;
-            if let Err(e) = worker.get().batch_execute(&check).await {
-                check_failed = Some(e);
-            }
+            // Look before switching roles, since a role may not see when a session
+            // of the user it switched from started
             let session = sql_query(
                 "select pid, (extract(epoch from backend_start) * 1000000)::int8 as started
                    from pg_stat_activity where pid = pg_backend_pid()",
             )
             .get_result::<Session>(worker.get())
             .await?;
+            worker.get().batch_execute(&setup).await?;
+            if let Err(e) = worker.get().batch_execute(&check).await {
+                check_failed = Some(e);
+            }
             self.worker_sessions().push(session);
             workers.push(worker);
         }

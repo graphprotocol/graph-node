@@ -2989,6 +2989,88 @@ fn pause_before_vacuum_runs_in_vain() {
 }
 
 #[test]
+fn say_how_to_see_the_sessions_that_hold_back_cleanup() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+
+        // The run's user owns the table, but may not see all about the
+        // session of another user that holds on to an old snapshot
+        let role = "compress_blocks_no_stats";
+        let owner = names(
+            &store,
+            format!(
+                "select tableowner::text as name from pg_tables
+                  where schemaname = '{nsp}' and tablename = 'blocks'"
+            ),
+        )
+        .await
+        .remove(0);
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role} nosuperuser")).await;
+        for stmt in [
+            format!("grant usage on schema {nsp} to {role}"),
+            format!(
+                "grant select, insert, update, delete on public.compress_blocks_progress to {role}"
+            ),
+            format!("alter table {nsp}.blocks owner to {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(
+                "begin isolation level repeatable read;
+                 set local application_name = 'compress-test-holder';
+                 select 1",
+            )
+            .await
+            .unwrap();
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let hidden = store
+            .compress_blocks_as_for_tests(role, &req, &mut TestReporter::default())
+            .await;
+
+        // With pg_read_all_stats it sees everything
+        reset_compress_blocks(&store, &nsp).await;
+        execute(&store, format!("grant pg_read_all_stats to {role}")).await;
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(1),
+            ..compress_request(BlockCompression::None)
+        };
+        let shown = store
+            .compress_blocks_as_for_tests(role, &req, &mut TestReporter::default())
+            .await;
+        holder.batch_execute("commit").await.unwrap();
+        execute(&store, format!("alter table {nsp}.blocks owner to {owner}")).await;
+        execute(&store, format!("drop owned by {role}")).await;
+        execute(&store, format!("drop role {role}")).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let hidden = hidden.unwrap_err().to_string();
+        assert!(
+            hidden.contains("application compress-test-holder, state ?"),
+            "{hidden}"
+        );
+        assert!(
+            hidden.contains(&format!("grant pg_read_all_stats to {role}")),
+            "{hidden}"
+        );
+        let shown = shown.unwrap_err().to_string();
+        assert!(shown.contains("state idle in transaction"), "{shown}");
+        assert!(!shown.contains("pg_read_all_stats"), "{shown}");
+    })
+}
+
+#[test]
 fn pause_while_cleanup_is_held_back() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
