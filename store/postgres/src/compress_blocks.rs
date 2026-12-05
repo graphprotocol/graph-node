@@ -1537,10 +1537,14 @@ impl BlocksCompressor {
         }))
     }
 
+    /// Where the server's WAL ends. `pg_current_wal_lsn()` leaves out WAL
+    /// not yet written to disk, such as that of a VACUUM, which can wait for
+    /// the next round of the WAL writer
     async fn wal_lsn(&self, conn: &mut AsyncPgConnection) -> Result<u64, StoreError> {
         let lsn = number(
             conn,
-            "select pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8 as number".to_string(),
+            "select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::int8 as number"
+                .to_string(),
         )
         .await?;
         Ok(lsn.unwrap_or(0) as u64)
