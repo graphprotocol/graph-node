@@ -1438,9 +1438,11 @@ impl BlocksCompressor {
             window / MB
         ));
 
-        // Rows that died before we started only make room for the blocks we
-        // move once VACUUM ran. What it can not remove yet is not ours, and the
-        // VACUUM after each round says what holds that back
+        // Rows that died before we started only make room once VACUUM removed
+        // them, so wait for what still needs them as for our own writes. Rows it
+        // leaves anyway are not ours, and each round's VACUUM checks for those
+        let now = "select pg_current_xact_id()::xid::text as res";
+        state.first_write = Some(text(conn, now.to_string()).await?);
         self.vacuum(conn, reporter, &mut pace, &mut state, true)
             .await?;
         self.map_chunks(conn).await?;

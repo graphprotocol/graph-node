@@ -3736,6 +3736,70 @@ fn shrink_compresses_blocks_that_do_not_fit_in_front() {
 }
 
 #[test]
+fn shrink_waits_for_sessions_that_keep_deleted_rows() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // A session that took its snapshot before most blocks were deleted
+        // keeps VACUUM from removing them, and ends while shrinking waits
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(
+                "begin isolation level repeatable read;
+                 set local application_name = 'compress-test-holder';
+                 select 1",
+            )
+            .await
+            .unwrap();
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 400"),
+        )
+        .await;
+        let before = toast_size(&store, &nsp).await;
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            holder.batch_execute("commit").await.unwrap();
+        });
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            window: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter {
+            allow_pauses: true,
+            ..Default::default()
+        };
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        holder.await.unwrap();
+        let after = toast_size(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let said = reporter.messages.join("\n");
+        assert!(
+            report.done && 2 * after.toast < before.toast,
+            "{before:?} {after:?} {report:?}\n{said}"
+        );
+        let named = reporter.pauses.iter().any(|pause| {
+            matches!(pause, CompressBlocksPause::CleanupHeldBack { holders, .. }
+                if holders.iter().any(|holder| holder.contains("compress-test-holder")))
+        });
+        assert!(named, "{:?}", reporter.pauses);
+    })
+}
+
+#[test]
 fn only_the_owner_can_shrink_without_the_column() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {
