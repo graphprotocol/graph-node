@@ -453,7 +453,9 @@ writes keeps `VACUUM` from removing old rows; it names what holds them back, and
 which hold nothing back. Its `VACUUM` stops, too, when slots or the archiver hold back more than
 `--max-wal-backlog` while it runs, and tries again once they have caught up. It needs to see how far replicas
 are behind, which a user who is not a superuser can only do with the `pg_read_all_stats` or `pg_monitor`
-role, and refuses to start without it when there are replicas.
+role, and refuses to start without it when there are replicas. Without that role it can not see the state of
+another user's session that holds back `VACUUM` or when its transaction started either, shows those as `?` and
+says so.
 
 ### COSTS
 
