@@ -2188,6 +2188,73 @@ fn resume_compressing_blocks() {
 }
 
 #[test]
+fn vacuum_counts_what_a_stopped_run_rewrote() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        // Continuing the stopped run counts what it rewrote, and so does
+        // starting another run in its place
+        for again in [BlockCompression::Zstd(1), BlockCompression::Zstd(3)] {
+            reset_compress_blocks(&store, &nsp).await;
+            // The first batch, blocks 0 to 2 and 100 to 106, holds 7 big blocks,
+            // and VACUUM is due once 8 small blocks after them are rewritten too
+            add_blocks(&store, &nsp, 100, 7, 20_000).await;
+            add_blocks(&store, &nsp, 107, 33, 0).await;
+            let query = format!(
+                "select sum(pg_column_size(data))::text as name
+                   from {nsp}.blocks where number between 100 and 114"
+            );
+            let due = names(&store, query).await[0].parse::<u64>().unwrap();
+            let req = CompressBlocksRequest {
+                vacuum_every: Some(due),
+                ..compress_request(BlockCompression::Zstd(1))
+            };
+            let vacuums = |reporter: &TestReporter| {
+                let ran = reporter
+                    .messages
+                    .iter()
+                    .filter(|m| m.starts_with("ran VACUUM"));
+                ran.count()
+            };
+
+            let mut reporter = TestReporter::with_hook(|step| {
+                async move {
+                    match step {
+                        CompressBlocksStep::Written { .. } => Err(anyhow!("stopped").into()),
+                        _ => Ok(()),
+                    }
+                }
+                .boxed()
+            });
+            let stopped = store.compress_blocks(&req, &mut reporter).await;
+            let before = vacuums(&reporter);
+            let req = CompressBlocksRequest {
+                compression: again,
+                ..req
+            };
+            let mut reporter = TestReporter::default();
+            let res = store.compress_blocks(&req, &mut reporter).await;
+            execute(
+                &store,
+                format!("delete from {nsp}.blocks where number >= 100"),
+            )
+            .await;
+            reset_compress_blocks(&store, &nsp).await;
+
+            let err = stopped.unwrap_err();
+            assert!(err.to_string().contains("stopped"), "{err}");
+            assert_eq!(0, before);
+            // VACUUM runs within the first batch of the second run, and again
+            // once that run ends
+            res.unwrap();
+            assert_eq!(2, vacuums(&reporter), "{again}: {:?}", reporter.messages);
+        }
+    })
+}
+
+#[test]
 fn vacuum_gives_way_to_others() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {
@@ -2818,29 +2885,37 @@ fn compress_blocks_needs_migration() {
         reset_compress_blocks(&store, &nsp).await;
 
         // graphman does not run database migrations, so the table for the
-        // progress can be missing
-        execute(
-            &store,
-            "alter table public.compress_blocks_progress rename to compress_blocks_progress_hidden"
-                .to_string(),
-        )
-        .await;
-        let run = store
-            .compress_blocks(
-                &compress_request(BlockCompression::Zstd(1)),
-                &mut TestReporter::default(),
-            )
-            .await;
-        let status = store.compress_blocks_status().await;
-        execute(
-            &store,
-            "alter table public.compress_blocks_progress_hidden rename to compress_blocks_progress"
-                .to_string(),
-        )
-        .await;
+        // progress, or its newest column, can be missing
+        let progress = "public.compress_blocks_progress";
+        let hidden = [
+            (
+                format!("alter table {progress} rename to compress_blocks_progress_hidden"),
+                format!("alter table {progress}_hidden rename to compress_blocks_progress"),
+            ),
+            (
+                format!("alter table {progress} drop column rows_since_vacuum"),
+                format!(
+                    "alter table {progress} add column rows_since_vacuum int8 not null default 0"
+                ),
+            ),
+        ];
+        for (hide, show) in hidden {
+            execute(&store, hide.clone()).await;
+            let run = store
+                .compress_blocks(
+                    &compress_request(BlockCompression::Zstd(1)),
+                    &mut TestReporter::default(),
+                )
+                .await;
+            let status = store.compress_blocks_status().await;
+            execute(&store, show).await;
 
-        for err in [run.unwrap_err(), status.unwrap_err()] {
-            assert!(err.to_string().contains("database migrate"), "{err}");
+            for err in [run.unwrap_err(), status.unwrap_err()] {
+                assert!(
+                    err.to_string().contains("database migrate"),
+                    "{hide}: {err}"
+                );
+            }
         }
         assert!(!raw_block(&store, &nsp, &BLOCK_ONE).await.is_compressed());
     })

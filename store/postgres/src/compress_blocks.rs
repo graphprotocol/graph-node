@@ -308,6 +308,10 @@ struct ProgressRow {
     skipped: i64,
     #[diesel(sql_type = BigInt)]
     failed: i64,
+    #[diesel(sql_type = BigInt)]
+    since_vacuum: i64,
+    #[diesel(sql_type = BigInt)]
+    rows_since_vacuum: i64,
 }
 
 #[derive(QueryableByName)]
@@ -648,14 +652,6 @@ impl BlocksCompressor {
         lock_id(&self.nsp)
     }
 
-    async fn exists(&self, conn: &mut AsyncPgConnection, table: &str) -> Result<bool, StoreError> {
-        is_true(
-            conn,
-            format!("select to_regclass('{table}') is not null as res"),
-        )
-        .await
-    }
-
     /// Make sure that nobody else compresses these blocks, and that none of
     /// our statements waits long for a lock on the table, since queries that
     /// need a conflicting lock would queue behind it
@@ -713,13 +709,19 @@ impl BlocksCompressor {
     }
 
     /// graphman does not run database migrations, and the table for the
-    /// progress is missing until something else does
+    /// progress, or its newest column, is missing until something else does
     async fn check_progress_table(&self, conn: &mut AsyncPgConnection) -> Result<(), StoreError> {
-        if self.exists(conn, &self.progress).await? {
+        let migrated = format!(
+            "select exists(select 1 from pg_attribute
+                            where attrelid = to_regclass('{}')
+                              and attname = 'rows_since_vacuum' and not attisdropped) as res",
+            self.progress
+        );
+        if is_true(conn, migrated).await? {
             return Ok(());
         }
         Err(anyhow!(
-            "the table {} is missing since the database migrations of this version of \
+            "the table {} is missing or out of date since the database migrations of this version of \
              graph-node have not run yet; graphman does not run them itself, so run \
              `graphman --config <config> database migrate` or start a graph-node of this \
              version first",
@@ -1023,6 +1025,7 @@ impl BlocksCompressor {
                 let rewritten = state.rows_since_vacuum;
                 state.since_vacuum = 0;
                 state.rows_since_vacuum = 0;
+                self.save_since_vacuum(conn, state).await?;
                 reporter.message(&format!(
                     "ran VACUUM on {} in {}s",
                     self.blocks,
@@ -1297,7 +1300,13 @@ impl BlocksCompressor {
         compression: BlockCompression,
         reporter: &mut dyn CompressBlocksReporter,
     ) -> Result<State, StoreError> {
-        if let Some(state) = self.load(conn).await?
+        let earlier = self.load(conn).await?;
+        // A run in place of one that stopped still has to VACUUM after what
+        // that one rewrote
+        let (since_vacuum, rows_since_vacuum) = earlier.as_ref().map_or((0, 0), |state| {
+            (state.since_vacuum, state.rows_since_vacuum)
+        });
+        if let Some(state) = earlier
             && state.progress.compression == compression
             && Self::is_unfinished(&state)
         {
@@ -1317,12 +1326,16 @@ impl BlocksCompressor {
             .execute(conn)
             .await?;
             sql_query(format!(
-                "insert into {}(namespace, next_block, last_block, compression)
-                 select $2, coalesce(min(number), 0), coalesce(max(number), -1), $1 from {}",
+                "insert into {}(namespace, next_block, last_block, compression,
+                                since_vacuum, rows_since_vacuum)
+                 select $2, coalesce(min(number), 0), coalesce(max(number), -1), $1, $3, $4
+                   from {}",
                 self.progress, self.blocks
             ))
             .bind::<Text, _>(compression.to_string())
             .bind::<Text, _>(&self.nsp)
+            .bind::<BigInt, _>(since_vacuum as i64)
+            .bind::<BigInt, _>(rows_since_vacuum as i64)
             .execute(conn)
             .await?;
             Ok(())
@@ -1335,7 +1348,8 @@ impl BlocksCompressor {
 
     async fn load(&self, conn: &mut AsyncPgConnection) -> Result<Option<State>, StoreError> {
         let row = sql_query(format!(
-            "select next_block, last_block, compression, retry, skipped, failed
+            "select next_block, last_block, compression, retry, skipped, failed,
+                    since_vacuum, rows_since_vacuum
                from {} where namespace = $1",
             self.progress
         ))
@@ -1360,8 +1374,8 @@ impl BlocksCompressor {
             progress,
             retry: row.retry,
             vacuum_every: DEFAULT_VACUUM_EVERY,
-            since_vacuum: 0,
-            rows_since_vacuum: 0,
+            since_vacuum: row.since_vacuum as u64,
+            rows_since_vacuum: row.rows_since_vacuum as u64,
             counts_dead_rows: false,
         }))
     }
@@ -1740,8 +1754,9 @@ impl BlocksCompressor {
             .await
     }
 
-    /// Save how far the run got and which blocks it needs to try again, and
-    /// count `failed` more blocks that could not be converted
+    /// Save how far the run got, which blocks it needs to try again and how
+    /// much it rewrote since the last VACUUM, and count `failed` more blocks
+    /// that could not be converted
     async fn save_progress(
         &self,
         conn: &mut AsyncPgConnection,
@@ -1749,13 +1764,35 @@ impl BlocksCompressor {
         failed: usize,
     ) -> Result<(), StoreError> {
         sql_query(format!(
-            "update {} set next_block = $1, retry = $2, failed = failed + $3
+            "update {} set next_block = $1, retry = $2, failed = failed + $3,
+                    since_vacuum = $5, rows_since_vacuum = $6
               where namespace = $4",
             self.progress
         ))
         .bind::<BigInt, _>(state.progress.next_block)
         .bind::<Array<Bytea>, _>(&state.retry)
         .bind::<BigInt, _>(failed as i64)
+        .bind::<Text, _>(&self.nsp)
+        .bind::<BigInt, _>(state.since_vacuum as i64)
+        .bind::<BigInt, _>(state.rows_since_vacuum as i64)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Save how much the run rewrote since the last VACUUM, so that running
+    /// the command again after a stop still runs VACUUM in time
+    async fn save_since_vacuum(
+        &self,
+        conn: &mut AsyncPgConnection,
+        state: &State,
+    ) -> Result<(), StoreError> {
+        sql_query(format!(
+            "update {} set since_vacuum = $1, rows_since_vacuum = $2 where namespace = $3",
+            self.progress
+        ))
+        .bind::<BigInt, _>(state.since_vacuum as i64)
+        .bind::<BigInt, _>(state.rows_since_vacuum as i64)
         .bind::<Text, _>(&self.nsp)
         .execute(conn)
         .await?;
