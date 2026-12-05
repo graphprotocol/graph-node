@@ -3032,6 +3032,59 @@ fn blocks_that_nodes_add_do_not_stop_the_run() {
 }
 
 #[test]
+fn vacuum_first_after_cleanup_was_held_back() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 100, 16_000).await;
+
+        // An old snapshot keeps VACUUM from removing the rows we rewrite, and
+        // the run stops for it
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute("begin isolation level repeatable read; select 1")
+            .await
+            .unwrap();
+        let req = CompressBlocksRequest {
+            vacuum_every: Some(64 * 1024),
+            ..compress_request(BlockCompression::Zstd(1))
+        };
+        let stopped = store
+            .compress_blocks(&req, &mut TestReporter::default())
+            .await;
+        holder.batch_execute("commit").await.unwrap();
+        let stopped_at = count_compressed(&store, &nsp).await;
+
+        // Once it is gone, running again cleans up what the first run left
+        // before rewriting more
+        let mut reporter = TestReporter::default();
+        let rerun = store.compress_blocks(&req, &mut reporter).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100"),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let err = stopped.unwrap_err().to_string();
+        assert!(err.contains("clean"), "{err}");
+        assert!(0 < stopped_at && stopped_at < 103, "{stopped_at}");
+        rerun.unwrap();
+        let first = |wanted: fn(&CompressBlocksStep) -> bool| {
+            reporter.steps.iter().position(wanted).unwrap()
+        };
+        let vacuum = first(|step| matches!(step, CompressBlocksStep::Vacuum));
+        let read = first(|step| matches!(step, CompressBlocksStep::Read { .. }));
+        assert!(vacuum < read, "{:?}", reporter.steps);
+    })
+}
+
+#[test]
 fn pause_before_vacuum_runs_in_vain() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, _, _| async move {

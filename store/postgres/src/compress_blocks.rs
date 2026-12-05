@@ -1166,20 +1166,26 @@ impl BlocksCompressor {
                 .try_vacuum(conn, reporter, truncate, state.max_wal_backlog)
                 .await?;
             let Some(gave_way) = gave_way else {
-                let rewritten = state.rows_since_vacuum;
-                state.since_vacuum = 0;
-                state.rows_since_vacuum = 0;
-                state.first_write = None;
-                self.save_since_vacuum(conn, state).await?;
                 reporter.message(&format!(
                     "ran VACUUM on {} in {}s",
                     self.blocks,
                     start.elapsed().as_secs()
                 ));
                 let held = match before {
-                    Some(before) => self.held_back(conn, &before, rewritten).await?,
+                    Some(before) => {
+                        self.held_back(conn, &before, state.rows_since_vacuum)
+                            .await?
+                    }
                     None => None,
                 };
+                // What VACUUM could not clean up still counts, so that the
+                // next run starts with a VACUUM
+                if held.is_none() {
+                    state.since_vacuum = 0;
+                    state.rows_since_vacuum = 0;
+                    state.first_write = None;
+                }
+                self.save_since_vacuum(conn, state).await?;
                 self.pause_for_wal(conn, pace, state).await?;
                 return Ok(held);
             };
