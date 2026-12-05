@@ -1443,6 +1443,8 @@ impl BlocksCompressor {
         // leaves anyway are not ours, and each round's VACUUM checks for those
         let now = "select pg_current_xact_id()::xid::text as res";
         state.first_write = Some(text(conn, now.to_string()).await?);
+        // Start counting the WAL so that this VACUUM's counts like any other's
+        self.meter_wal(conn, &mut pace, &mut state).await?;
         self.vacuum(conn, reporter, &mut pace, &mut state, true)
             .await?;
         self.map_chunks(conn).await?;

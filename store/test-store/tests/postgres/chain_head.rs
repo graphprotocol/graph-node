@@ -3800,6 +3800,50 @@ fn shrink_waits_for_sessions_that_keep_deleted_rows() {
 }
 
 #[test]
+fn shrink_counts_the_wal_of_its_first_vacuum() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the last blocks leaves all the work to the first VACUUM
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 200"),
+        )
+        .await;
+        let lsn = async || {
+            let query = "select pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8::text as name";
+            names(&store, query.to_string()).await[0]
+                .parse::<u64>()
+                .unwrap()
+        };
+        let start = lsn().await;
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let report = store
+            .shrink_blocks(&req, &mut TestReporter::default())
+            .await
+            .unwrap();
+        let run = lsn().await - start;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.done && report.rounds == 0, "{report:?}");
+        let wal = report.wal_bytes;
+        assert!(wal > 0 && wal <= run, "{wal} of {run}");
+    })
+}
+
+#[test]
 fn only_the_owner_can_shrink_without_the_column() {
     let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
     run_test_async(chain, |store, diesel_store, _| async move {
