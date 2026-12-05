@@ -381,6 +381,7 @@ Inspect all blocks after block `13000000`:
     SUBCOMMANDS:
         run         Rewrite the blocks with the given compression, or continue a run that did not finish
         status      Show how far the last run got
+        shrink      Give the space that rewriting blocks freed back to the disk (Postgres 17 or later)
 
 ### DESCRIPTION
 
@@ -418,12 +419,23 @@ resolved continues where it stopped. That check needs Postgres 15 or later; on o
 when it starts that it can not check. The files of the table do not get smaller, but the space inside them is
 reused for new blocks.
 
+`shrink` gives the freed space back to the disk: it moves the blocks stored at the end of the table's TOAST table
+into free space nearer its start, as they are stored unless `--compression` says otherwise, and lets `VACUUM`
+cut off the empty end. It repeats that until the TOAST table is within about 10% of the size of the block data in
+it, stops getting smaller, or the blocks it moves no longer fit into free space in front of the others. It needs
+Postgres 17 or later,
+and needs to read the TOAST table, which a user who is not a superuser can only do after a superuser runs
+`grant usage on schema pg_toast to <user>`. While it works, it keeps a map from the data in the TOAST table to
+the blocks it belongs to in a temporary table, which goes away when it ends. The map takes up about 180 bytes
+of disk per block, measured on test data, and twice that for a block with both an uncompressed and a compressed
+value in the TOAST table. It pauses for the same reasons as `run`.
+
 To limit the load on the database, the command limits how much WAL the server writes per second while it works,
 and pauses while replicas fall behind. That limit counts all WAL the server writes, not only the command's own, and
 holds for all its connections together. Besides its `--jobs` connections, the command uses 1 connection of its own
 and 1 for `VACUUM`, all from the connection pool of the chain's shard; `graphman` raises `--pool-size` to make
 room for them, and with `--pool-size 0` the command stops before it starts if the shard's `pool_size` in the
-configuration is too small.
+configuration is too small. `shrink` works on 1 connection of its own and 1 for `VACUUM`.
 The `VACUUM` it runs stops when another session waits more than a second for a lock on the table, and tries
 again once nobody waits. Writing a batch never waits for a block that a node has locked, and the command stops
 with an error rather than wait more than 2 seconds for a lock on the table, since everybody who needs a
@@ -460,12 +472,14 @@ says so.
   checkpoint plus up to `--max-wal-backlog` that replication slots or archiving hold back.
 - Filesystem snapshots and incremental backups keep the old blocks, so the space on their disks is only freed
   once they expire.
+- Shrinking truncates the table, which needs a short exclusive lock on it. Replicas replay that lock, which can
+  delay queries running on them, or cancel them.
 
 ### UNDO
 
 Set `block_compression = "none"` on every node so that new blocks are stored uncompressed, then run
 `run --compression none`, which writes compressed blocks back uncompressed. That needs room for the uncompressed
-blocks again.
+blocks again. `shrink` then gives back to the disk whatever space that leaves free in the table.
 
 ### OPTIONS
 
@@ -481,11 +495,18 @@ blocks again.
   WAL. The default is 8
 - `--jobs`: how many batches to write at once, each on a connection of its own. The default is 4
 
+`shrink` has these options:
+
+- `--compression`: store the blocks that move this way, so that `zstd:1` compresses uncompressed blocks and
+  `none` uncompresses compressed ones. Without it, blocks move as they are stored
+- `--max-rate` and `--max-wal-backlog`: as for `run`, with the same defaults
+
 ### EXAMPLES
 
-Compress all blocks for mainnet:
+Compress all blocks for mainnet, and then give the space that freed back to the disk:
 
     graphman --config config.toml chain compress-blocks mainnet run
+    graphman --config config.toml chain compress-blocks mainnet shrink
 
 Compress them with 8 connections, letting the server write up to 100 MB of WAL a second:
 
