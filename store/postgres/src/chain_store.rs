@@ -41,7 +41,7 @@ use crate::AsyncPgConnection;
 use crate::block_compression::BlockCompression;
 use crate::compress_blocks::{
     BlocksCompressor, CompressBlocksProgress, CompressBlocksReporter, CompressBlocksRequest,
-    CompressBlocksStatus,
+    CompressBlocksStatus, ShrinkBlocksReport, ShrinkBlocksRequest,
 };
 use crate::vid_batcher::AdaptiveBatchSize;
 use crate::{chain_head_listener::ChainHeadUpdateSender, pool::ConnectionPool};
@@ -3330,6 +3330,32 @@ impl ChainStore {
     ) -> Result<CompressBlocksProgress, StoreError> {
         let (compressor, conn) = self.blocks_compressor().await?;
         compressor.run_as_for_tests(conn, role, req, reporter).await
+    }
+
+    /// Give the space that compressing blocks freed inside the blocks table
+    /// back to the disk
+    pub async fn shrink_blocks(
+        &self,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        let (compressor, conn) = self.blocks_compressor().await?;
+        compressor.shrink(conn, req, reporter).await
+    }
+
+    /// Shrink the blocks table as `role` to see what users without some
+    /// privileges get
+    #[cfg(debug_assertions)]
+    pub async fn shrink_blocks_as_for_tests(
+        &self,
+        role: &str,
+        req: &ShrinkBlocksRequest,
+        reporter: &mut dyn CompressBlocksReporter,
+    ) -> Result<ShrinkBlocksReport, StoreError> {
+        let (compressor, conn) = self.blocks_compressor().await?;
+        compressor
+            .shrink_as_for_tests(conn, role, req, reporter)
+            .await
     }
 
     pub async fn compress_blocks_status(&self) -> Result<CompressBlocksStatus, StoreError> {

@@ -26,6 +26,7 @@ use graph_store_postgres::Store as DieselStore;
 use graph_store_postgres::{
     BlockCompression, ChainStoreMetrics, CompressBlocksPause, CompressBlocksProgress,
     CompressBlocksReporter, CompressBlocksRequest, CompressBlocksStatus, CompressBlocksStep,
+    ShrinkBlocksRequest,
 };
 use graph_store_postgres::{ChainStore as DieselChainStore, layout_for_tests::FAKE_NETWORK_SHARED};
 
@@ -809,8 +810,13 @@ async fn reset_compress_blocks(store: &DieselChainStore, namespace: &str) {
 
 /// Read blocks through a chain store that has nothing cached in memory
 async fn read_stored_blocks(store: &DieselChainStore, blocks: &[&FakeBlock]) -> Vec<String> {
-    let store = compressing_store(store, BlockCompression::None);
     let hashes = blocks.iter().map(|block| block.block_hash()).collect();
+    read_blocks(store, hashes).await
+}
+
+/// Read the blocks with the given hashes through the chain store
+async fn read_blocks(store: &DieselChainStore, hashes: Vec<BlockHash>) -> Vec<String> {
+    let store = compressing_store(store, BlockCompression::None);
     let mut blocks: Vec<_> = store
         .blocks(hashes)
         .await
@@ -3425,6 +3431,768 @@ fn pause_while_a_slot_holds_wal() {
         );
         assert!(!raw_block(&store, &nsp, &BLOCK_TWO).await.is_compressed());
         reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+/// The size of the TOAST table of the blocks table, and of the block data in it
+#[derive(Debug)]
+struct ToastSize {
+    toast: i64,
+    live: i64,
+}
+
+async fn toast_size(store: &DieselChainStore, namespace: &str) -> ToastSize {
+    #[derive(diesel::QueryableByName)]
+    struct Size {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        toast: i64,
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        live: i64,
+    }
+
+    let mut conn = store.get_conn_for_test().await.unwrap();
+    let size: Size = diesel::sql_query(format!(
+        "select pg_relation_size(reltoastrelid)::int8 as toast,
+                (select coalesce(sum(pg_column_size(data))
+                                   filter (where pg_column_toast_chunk_id(data) is not null), 0)
+                        + coalesce(sum(pg_column_size(data_zstd))
+                                   filter (where pg_column_toast_chunk_id(data_zstd) is not null), 0)
+                   from {namespace}.blocks)::int8 as live
+           from pg_class where oid = '{namespace}.blocks'::regclass"
+    ))
+    .get_result(&mut conn)
+    .await
+    .unwrap();
+    ToastSize {
+        toast: size.toast,
+        live: size.live,
+    }
+}
+
+fn shrink_request() -> ShrinkBlocksRequest {
+    ShrinkBlocksRequest {
+        compression: Some(BlockCompression::Zstd(1)),
+        max_wal_rate: 1_000_000_000_000,
+        max_wal_backlog: 1_000_000_000_000,
+        window: Some(1 << 20),
+    }
+}
+
+#[test]
+fn shrink_blocks_table() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            let err = store
+                .shrink_blocks(&shrink_request(), &mut TestReporter::default())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Postgres 17"), "{err}");
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Compressing leaves the space the uncompressed blocks took up
+        // inside the table. Blocks of realistic size waste little space at
+        // the end of their last page in the TOAST table
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        compress_blocks(&store, BlockCompression::Zstd(1))
+            .await
+            .unwrap();
+        let hashes: Vec<BlockHash> = names(
+            &store,
+            format!("select encode(hash, 'hex') as name from {nsp}.blocks"),
+        )
+        .await
+        .iter()
+        .map(|hash| hash.parse().unwrap())
+        .collect();
+        let read = read_blocks(&store, hashes.clone()).await;
+        let tables_before = tables(&store, &nsp).await;
+        let before = toast_size(&store, &nsp).await;
+        assert!(before.toast > 2 * before.live, "{before:?}");
+
+        let report = store
+            .shrink_blocks(&shrink_request(), &mut TestReporter::default())
+            .await
+            .unwrap();
+        let after = toast_size(&store, &nsp).await;
+        assert!(report.done, "{report:?}");
+        assert!(10 * after.toast <= 12 * after.live, "{after:?}");
+        assert_eq!(
+            (before.toast, after.toast, after.live),
+            (
+                report.toast_before as i64,
+                report.toast_after as i64,
+                report.live as i64
+            )
+        );
+        assert_eq!(read, read_blocks(&store, hashes).await);
+        assert_eq!(tables_before, tables(&store, &nsp).await);
+
+        // A user who may not read TOAST tables learns how to change that
+        let role = "compress_blocks_no_toast";
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role}")).await;
+        let res = store
+            .shrink_blocks_as_for_tests(role, &shrink_request(), &mut TestReporter::default())
+            .await;
+        execute(&store, format!("drop role {role}")).await;
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("grant usage on schema pg_toast to {role}")),
+            "{err}"
+        );
+        reset_compress_blocks(&store, &nsp).await;
+    })
+}
+
+#[test]
+fn shrink_moves_blocks_as_they_are() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the first blocks frees space at the start of the table,
+        // and uncompressed blocks sit at its end
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+        )
+        .await;
+        execute(&store, format!("vacuum {nsp}.blocks")).await;
+        let uncompressed = format!(
+            "select number::text as name from {nsp}.blocks
+              where not coalesce((data->>'__zstd')::bool, false) order by number"
+        );
+        let plain = names(&store, uncompressed.clone()).await;
+        assert_eq!(203, plain.len());
+        let hashes: Vec<BlockHash> = names(
+            &store,
+            format!("select encode(hash, 'hex') as name from {nsp}.blocks"),
+        )
+        .await
+        .iter()
+        .map(|hash| hash.parse().unwrap())
+        .collect();
+        let read = read_blocks(&store, hashes.clone()).await;
+
+        // By default, blocks move as they are stored
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let report = store
+            .shrink_blocks(&req, &mut TestReporter::default())
+            .await
+            .unwrap();
+        let after = names(&store, uncompressed).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.blocks > 0, "{report:?}");
+        assert_eq!(plain, after);
+        assert_eq!(read, read_blocks(&store, hashes).await);
+    })
+}
+
+#[test]
+fn shrink_moves_big_blocks_in_small_batches() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the first 6 of 12 blocks of 12 MB frees space at the start
+        // of the table for the last 6, which are too big to move all at once
+        add_blocks(&store, &nsp, 100, 12, 12_000_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 106"),
+        )
+        .await;
+        execute(&store, format!("vacuum {nsp}.blocks")).await;
+
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            window: Some(72 << 20),
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let batches: Vec<usize> = reporter
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                CompressBlocksStep::Moving { blocks } => Some(*blocks),
+                _ => None,
+            })
+            .collect();
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.blocks >= 6, "{report:?}");
+        // A batch ends once its blocks take up 32 MiB
+        assert!(batches.iter().all(|blocks| *blocks <= 3), "{batches:?}");
+    })
+}
+
+#[test]
+fn shrink_keeps_its_map_in_a_temporary_table() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        let version = names(
+            &store,
+            "select current_setting('server_version_num') as name".to_string(),
+        )
+        .await;
+        if version[0].parse::<i32>().unwrap() < 170000 {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+        )
+        .await;
+        execute(&store, format!("vacuum {nsp}.blocks")).await;
+
+        // Look for the map while shrinking runs VACUUM
+        let maps = "select n.nspname || ' ' || c.relpersistence::text as name
+                      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                     where c.relname = 'compress_blocks_chunks' and c.relkind = 'r'"
+            .to_string();
+        let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        let mut reporter = TestReporter::with_hook({
+            let (store, maps, seen) = (store.cheap_clone(), maps.clone(), seen.clone());
+            move |step| {
+                let (store, maps, seen) = (store.cheap_clone(), maps.clone(), seen.clone());
+                async move {
+                    if step == CompressBlocksStep::Vacuum {
+                        let found = names(&store, maps).await;
+                        seen.lock().unwrap().push(found);
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let left = names(&store, maps).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.rounds > 0, "{report:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        for found in seen {
+            assert_eq!(1, found.len(), "{found:?}");
+            assert!(found[0].starts_with("pg_temp_"), "{found:?}");
+            assert!(found[0].ends_with(" t"), "{found:?}");
+        }
+        assert_eq!(Vec::<String>::new(), left);
+    })
+}
+
+/// Make room at the start of the TOAST table by deleting the first of the
+/// blocks we add, so that shrinking has blocks at its end to move
+async fn make_room(store: &DieselChainStore, nsp: &str) {
+    add_blocks(store, nsp, 100, 400, 64_000).await;
+    execute(
+        store,
+        format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+    )
+    .await;
+    execute(store, format!("vacuum {nsp}.blocks")).await;
+}
+
+async fn all_hashes(store: &DieselChainStore, nsp: &str) -> Vec<BlockHash> {
+    names(
+        store,
+        format!("select encode(hash, 'hex') as name from {nsp}.blocks order by number"),
+    )
+    .await
+    .iter()
+    .map(|hash| hash.parse().unwrap())
+    .collect()
+}
+
+async fn shrinks(store: &DieselChainStore) -> bool {
+    let version = names(
+        store,
+        "select current_setting('server_version_num') as name".to_string(),
+    )
+    .await;
+    version[0].parse::<i32>().unwrap() >= 170000
+}
+
+#[test]
+fn shrink_as_an_owner_who_is_not_a_superuser() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        make_room(&store, &nsp).await;
+        let hashes = all_hashes(&store, &nsp).await;
+        let read = read_blocks(&store, hashes.clone()).await;
+        let before = toast_size(&store, &nsp).await;
+
+        // A user who owns the blocks table and may read TOAST tables, but
+        // is no superuser, runs every statement, VACUUM included
+        let role = "compress_blocks_owner";
+        let owner = names(
+            &store,
+            format!(
+                "select tableowner::text as name from pg_tables
+                  where schemaname = '{nsp}' and tablename = 'blocks'"
+            ),
+        )
+        .await
+        .remove(0);
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role} nosuperuser")).await;
+        for stmt in [
+            format!("grant usage on schema {nsp} to {role}"),
+            format!("grant usage on schema pg_toast to {role}"),
+            format!("alter table {nsp}.blocks owner to {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let res = store
+            .shrink_blocks_as_for_tests(role, &req, &mut TestReporter::default())
+            .await;
+        let after = toast_size(&store, &nsp).await;
+        for stmt in [
+            format!("alter table {nsp}.blocks owner to {owner}"),
+            format!("revoke usage on schema pg_toast from {role}"),
+            format!("revoke usage on schema {nsp} from {role}"),
+            format!("drop role {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        let report = res.unwrap();
+        assert!(report.rounds > 0 && report.blocks > 0, "{report:?}");
+        assert!(after.toast < before.toast, "{before:?} {after:?}");
+        assert_eq!(read, read_blocks(&store, hashes).await);
+    })
+}
+
+#[test]
+fn shrink_stops_once_moved_blocks_no_longer_fit() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        // pglz leaves these blocks just over 1 TOAST chunk, while lz4, which
+        // Postgres 19 uses by default, fits each in 1
+        let compression =
+            |method| format!("alter table {nsp}.blocks alter column data set compression {method}");
+        execute(&store, compression("pglz")).await;
+
+        // Blocks of about 2 KB fill only 3 quarters of each TOAST page, so once
+        // VACUUM FULL packs them the table is as small as it gets, yet not
+        // within 10% of their size. The window covers all of it
+        add_blocks(&store, &nsp, 100, 2_000, 1_408).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        let before = toast_size(&store, &nsp).await;
+        assert!(10 * before.toast > 11 * before.live, "{before:?}");
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            window: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let after = toast_size(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+        execute(&store, compression("default")).await;
+
+        // It stops after its first batch of 10 blocks, which each take up
+        // less than a page
+        let said = reporter.messages.join("\n");
+        assert!(
+            after.toast <= before.toast + 10 * 8192,
+            "{before:?} {after:?} {report:?}\n{said}"
+        );
+        assert!(
+            said.contains("as small as moving blocks can make it"),
+            "{said}"
+        );
+    })
+}
+
+#[test]
+fn shrink_keeps_going_while_moved_blocks_fit() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Deleting the first half of the blocks leaves plenty of room at the
+        // start of the TOAST table once VACUUM runs, and moving the rest
+        // there 1 window at a time takes several rounds
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 300"),
+        )
+        .await;
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        reset_compress_blocks(&store, &nsp).await;
+
+        let said = reporter.messages.join("\n");
+        assert!(report.done && report.rounds >= 3, "{report:?}\n{said}");
+    })
+}
+
+#[test]
+fn shrink_compresses_blocks_that_do_not_fit_in_front() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Blocks that get smaller as they move all move, although most of them
+        // do not fit into the space that deleting the first ones freed
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 160"),
+        )
+        .await;
+        let before = toast_size(&store, &nsp).await;
+        let req = ShrinkBlocksRequest {
+            window: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter::default();
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        let after = toast_size(&store, &nsp).await;
+        let plain = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where number >= 100 and not coalesce((data->>'__zstd')::bool, false)"
+            ),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let said = reporter.messages.join("\n");
+        assert!(
+            plain.is_empty() && after.toast < before.toast,
+            "{} uncompressed {before:?} {after:?} {report:?}\n{said}",
+            plain.len()
+        );
+    })
+}
+
+#[test]
+fn shrink_waits_for_sessions_that_keep_deleted_rows() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        use diesel_async::SimpleAsyncConnection as _;
+
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // A session that took its snapshot before most blocks were deleted
+        // keeps VACUUM from removing them, and ends while shrinking waits
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        let mut holder = store.get_conn_for_test().await.unwrap();
+        holder
+            .batch_execute(
+                "begin isolation level repeatable read;
+                 set local application_name = 'compress-test-holder';
+                 select 1",
+            )
+            .await
+            .unwrap();
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 100 and number < 400"),
+        )
+        .await;
+        let before = toast_size(&store, &nsp).await;
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            holder.batch_execute("commit").await.unwrap();
+        });
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            window: None,
+            ..shrink_request()
+        };
+        let mut reporter = TestReporter {
+            allow_pauses: true,
+            ..Default::default()
+        };
+        let report = store.shrink_blocks(&req, &mut reporter).await.unwrap();
+        holder.await.unwrap();
+        let after = toast_size(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        let said = reporter.messages.join("\n");
+        assert!(
+            report.done && 2 * after.toast < before.toast,
+            "{before:?} {after:?} {report:?}\n{said}"
+        );
+        let named = reporter.pauses.iter().any(|pause| {
+            matches!(pause, CompressBlocksPause::CleanupHeldBack { holders, .. }
+                if holders.iter().any(|holder| holder.contains("compress-test-holder")))
+        });
+        assert!(named, "{:?}", reporter.pauses);
+    })
+}
+
+#[test]
+fn shrink_counts_the_wal_of_its_first_vacuum() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+
+        // Packing the table first puts the blocks we add behind everything
+        // else, in the order we add them, so deleting the last ones leaves all
+        // the work to the first VACUUM
+        execute(&store, format!("vacuum full {nsp}.blocks")).await;
+        add_blocks(&store, &nsp, 100, 400, 64_000).await;
+        execute(
+            &store,
+            format!("delete from {nsp}.blocks where number >= 200"),
+        )
+        .await;
+        let lsn = async || {
+            let query =
+                "select pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::int8::text as name";
+            names(&store, query.to_string()).await[0]
+                .parse::<u64>()
+                .unwrap()
+        };
+        let start = lsn().await;
+        let req = ShrinkBlocksRequest {
+            compression: None,
+            ..shrink_request()
+        };
+        let report = store
+            .shrink_blocks(&req, &mut TestReporter::default())
+            .await
+            .unwrap();
+        let run = lsn().await - start;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.done && report.rounds == 0, "{report:?}");
+        let wal = report.wal_bytes;
+        assert!(wal > 0 && wal <= run, "{wal} of {run}");
+    })
+}
+
+#[test]
+fn only_the_owner_can_shrink_without_the_column() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, diesel_store, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        let store = store_without_column(&store, &diesel_store, &nsp).await;
+
+        // A user who may write the blocks table and read TOAST tables but
+        // does not own the table learns at once that it can not shrink it
+        let role = "compress_blocks_not_owner";
+        execute(&store, format!("drop role if exists {role}")).await;
+        execute(&store, format!("create role {role}")).await;
+        for stmt in [
+            format!("grant usage on schema {nsp} to {role}"),
+            format!("grant usage on schema pg_toast to {role}"),
+            format!("grant select, update on {nsp}.blocks to {role}"),
+        ] {
+            execute(&store, stmt).await;
+        }
+        let mut reporter = TestReporter {
+            allow_pauses: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.shrink_blocks_as_for_tests(role, &shrink_request(), &mut reporter),
+        )
+        .await;
+        let waited = start.elapsed();
+        execute(&store, format!("drop owned by {role}")).await;
+        execute(&store, format!("drop role {role}")).await;
+        let storage = column_storage(&store, &nsp).await;
+        reset_compress_blocks(&store, &nsp).await;
+        restore_column(&store, &nsp).await;
+
+        let err = res.expect("shrinking did not end").unwrap_err().to_string();
+        assert!(err.contains("only its owner"), "{err}");
+        assert!(waited < Duration::from_secs(5), "failed after {waited:?}");
+        assert_eq!(None, storage);
+    })
+}
+
+#[test]
+fn shrink_while_a_node_writes_blocks() {
+    let chain = vec![&*GENESIS_BLOCK, &*BLOCK_ONE, &*BLOCK_TWO];
+    run_test_async(chain, |store, _, _| async move {
+        let Some(nsp) = private_namespace(&store).await else {
+            return;
+        };
+        if !shrinks(&store).await {
+            return;
+        }
+        reset_compress_blocks(&store, &nsp).await;
+        make_room(&store, &nsp).await;
+
+        // After shrinking read the first blocks it moves, a node changes
+        // every block at the end of the table and adds new ones
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reporter = TestReporter::with_hook({
+            let (store, nsp, changed) = (store.cheap_clone(), nsp.clone(), changed.clone());
+            move |step| {
+                let (store, nsp, changed) = (store.cheap_clone(), nsp.clone(), changed.clone());
+                async move {
+                    if matches!(step, CompressBlocksStep::Moving { blocks } if blocks > 0)
+                        && !changed.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        execute(
+                            &store,
+                            format!(
+                                "update {nsp}.blocks
+                                    set data = jsonb_set(data, '{{block,extraData}}',
+                                                         '\"0xc0ffee\"')
+                                  where number >= 300"
+                            ),
+                        )
+                        .await;
+                        add_blocks(&store, &nsp, 600, 20, 64_000).await;
+                    }
+                    Ok(())
+                }
+                .boxed()
+            }
+        });
+        let report = store
+            .shrink_blocks(&shrink_request(), &mut reporter)
+            .await
+            .unwrap();
+
+        // Every block reads as the node last wrote it
+        let rows = names(
+            &store,
+            format!(
+                "select number::text || ' ' || encode(hash, 'hex') as name
+                   from {nsp}.blocks order by number"
+            ),
+        )
+        .await;
+        let mut blocks = Vec::new();
+        for row in &rows {
+            let (number, hash) = row.split_once(' ').unwrap();
+            let block = read_blocks(&store, vec![hash.parse().unwrap()]).await;
+            assert_eq!(1, block.len(), "block {number}");
+            blocks.push((number.parse::<i64>().unwrap(), block[0].clone()));
+        }
+        let compressed = names(
+            &store,
+            format!(
+                "select number::text as name from {nsp}.blocks
+                  where coalesce((data->>'__zstd')::bool, false)"
+            ),
+        )
+        .await;
+        reset_compress_blocks(&store, &nsp).await;
+
+        assert!(report.blocks > 0, "{report:?}");
+        assert!(!compressed.is_empty());
+        assert_eq!(223, blocks.len());
+        for (number, block) in blocks {
+            let changed = (300..600).contains(&number);
+            assert_eq!(changed, block.contains("c0ffee"), "block {number}");
+        }
     })
 }
 

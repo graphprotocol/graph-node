@@ -650,6 +650,22 @@ pub enum CompressBlocksCommand {
     },
     /// Show how far the last run got
     Status,
+    /// Give the space that rewriting blocks freed back to the disk by
+    /// moving the blocks at the end of the table forward and truncating it.
+    /// Needs Postgres 17 or later
+    Shrink {
+        /// How to store the blocks that move; without it, blocks move as
+        /// they are stored
+        #[clap(long)]
+        compression: Option<BlockCompression>,
+        /// How many MB of WAL to write per second at most
+        #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
+        max_rate: u64,
+        /// Pause while a replication slot or the WAL archiver holds back
+        /// more than this many GB of WAL
+        #[clap(long, default_value = "8", value_parser = clap::value_parser!(u64).range(1..))]
+        max_wal_backlog: u64,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -1597,7 +1613,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 CompressBlocks { chain_name, method } => {
                     use CompressBlocksCommand::*;
-                    use commands::compress_blocks::{run, status};
+                    use commands::compress_blocks::{run, shrink, status};
                     let chain_store = ctx.chain_store(&chain_name).await?;
                     match method {
                         Run {
@@ -1618,6 +1634,11 @@ async fn main() -> anyhow::Result<()> {
                             .await
                         }
                         Status => status(chain_store).await,
+                        Shrink {
+                            compression,
+                            max_rate,
+                            max_wal_backlog,
+                        } => shrink(chain_store, compression, max_rate, max_wal_backlog).await,
                     }
                 }
                 Truncate { chain_name, force } => {
