@@ -492,7 +492,9 @@ blocks again. `shrink` then gives back to the disk whatever space that leaves fr
 `run` has these options:
 
 - `--compression`: how to store the blocks, see `block_compression`; `none` uncompresses compressed blocks.
-  The default is the chain's `block_compression`; when that is `none`, `--compression` has to be given
+  The default continues an unfinished run at its own level if it compresses, or does not, like the chain's
+  `block_compression`; otherwise it is the chain's `block_compression`, and when that is `none`, `--compression`
+  has to be given
 - `--allow-mismatch`: use `--compression` even when it compresses blocks that `block_compression` stores
   uncompressed for the chain, or the other way round, which `run` otherwise refuses to do
 - `--max-rate`: how many MB of WAL the server may write per second at most. The default is 20

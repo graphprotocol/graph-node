@@ -69,22 +69,35 @@ impl CompressBlocksReporter for Reporter {
     }
 }
 
-/// How `run` stores the blocks of `chain`: as `--compression` says, or else
-/// as the configuration stores new blocks for it
+/// How `run` stores the blocks of `chain`: as `--compression` says, or like
+/// an `unfinished` run that compresses as the configuration does, so that it
+/// continues instead of starting over, or else as the configuration says
 pub fn run_compression(
     chain: &str,
     requested: Option<BlockCompression>,
     configured: BlockCompression,
+    unfinished: Option<BlockCompression>,
     allow_mismatch: bool,
 ) -> Result<BlockCompression, Error> {
-    let compression = match requested {
-        Some(compression) => compression,
-        None if configured != BlockCompression::None => configured,
-        None => bail!(
-            "the configuration stores new blocks for {chain} uncompressed; set \
-             `block_compression` for it first, or pass `--compression none` to uncompress \
-             the blocks in the cache"
-        ),
+    let compression = match (requested, unfinished) {
+        (Some(compression), _) => compression,
+        (None, Some(earlier)) if compresses(earlier) == compresses(configured) => earlier,
+        (None, _) if compresses(configured) => configured,
+        (None, earlier) => {
+            let continuing = earlier
+                .map(|earlier| {
+                    format!(
+                        "; an unfinished run stores blocks with {earlier}, which \
+                         `--compression {earlier} --allow-mismatch` continues"
+                    )
+                })
+                .unwrap_or_default();
+            bail!(
+                "the configuration stores new blocks for {chain} uncompressed; set \
+                 `block_compression` for it first, or pass `--compression none` to uncompress \
+                 the blocks in the cache{continuing}"
+            )
+        }
     };
     check_matches_config(chain, compression, configured, allow_mismatch)?;
     Ok(compression)
@@ -128,6 +141,16 @@ fn stored(compression: BlockCompression) -> String {
         BlockCompression::None => "uncompressed".to_string(),
         BlockCompression::Zstd(_) => format!("with {compression}"),
     }
+}
+
+/// The compression of the run that did not finish, if there is one
+pub async fn unfinished_compression(
+    chain_store: &ChainStore,
+) -> Result<Option<BlockCompression>, Error> {
+    Ok(match chain_store.compress_blocks_status().await? {
+        CompressBlocksStatus::Unfinished(progress) => Some(progress.compression),
+        CompressBlocksStatus::NotStarted | CompressBlocksStatus::Finished(_) => None,
+    })
 }
 
 pub async fn run(
@@ -242,7 +265,7 @@ mod tests {
         let zstd1: BlockCompression = "zstd:1".parse().unwrap();
         let zstd3: BlockCompression = "zstd:3".parse().unwrap();
         let run = |requested, configured, allow_mismatch| {
-            run_compression("mainnet", requested, configured, allow_mismatch)
+            run_compression("mainnet", requested, configured, None, allow_mismatch)
         };
         let refusal = |requested, configured| {
             run(requested, configured, false)
@@ -269,6 +292,31 @@ mod tests {
         assert!(refusal(Some(none), zstd1).contains("--allow-mismatch"));
         assert_eq!(zstd1, run(Some(zstd1), zstd3, true).unwrap());
         assert_eq!(none, run(Some(none), zstd1, true).unwrap());
+    }
+
+    #[test]
+    fn run_continues_an_unfinished_run_that_agrees_with_the_configuration() {
+        let none = BlockCompression::None;
+        let zstd1: BlockCompression = "zstd:1".parse().unwrap();
+        let zstd3: BlockCompression = "zstd:3".parse().unwrap();
+        let run = |configured, unfinished| {
+            run_compression("mainnet", None, configured, Some(unfinished), false)
+        };
+
+        // It keeps its own level, since a new one would start over from the
+        // first block
+        assert_eq!(zstd1, run(zstd3, zstd1).unwrap());
+        assert_eq!(none, run(none, none).unwrap());
+        // One that went the other way starts over as the configuration says
+        assert_eq!(zstd3, run(zstd3, none).unwrap());
+        let err = run(none, zstd1).unwrap_err().to_string();
+        assert!(
+            err.contains("`--compression zstd:1 --allow-mismatch` continues"),
+            "got: {err}"
+        );
+        // An explicit --compression still decides
+        let explicit = run_compression("mainnet", Some(zstd3), zstd3, Some(zstd1), false);
+        assert_eq!(zstd3, explicit.unwrap());
     }
 
     #[test]

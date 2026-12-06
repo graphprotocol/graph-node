@@ -1624,6 +1624,7 @@ async fn main() -> anyhow::Result<()> {
                     use CompressBlocksCommand::*;
                     use commands::compress_blocks::{
                         check_matches_config, run, run_compression, shrink, status,
+                        unfinished_compression,
                     };
                     let configured = ctx.config.chains.block_compression(&chain_name);
                     let chain_store = ctx.chain_store(&chain_name).await?;
@@ -1636,10 +1637,15 @@ async fn main() -> anyhow::Result<()> {
                             max_wal_backlog,
                             jobs,
                         } => {
+                            let unfinished = match compression {
+                                Some(_) => None,
+                                None => unfinished_compression(&chain_store).await?,
+                            };
                             let compression = run_compression(
                                 &chain_name,
                                 compression,
                                 configured,
+                                unfinished,
                                 allow_mismatch,
                             )?;
                             run(
