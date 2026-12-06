@@ -387,7 +387,11 @@ Inspect all blocks after block `13000000`:
 
 The `block_compression` setting (see [config.md](config.md)) only affects blocks that are written after it has
 been set. The `compress-blocks` command compresses the blocks that are already in the block cache. It can be run
-while the chain is in use. Set `block_compression` first so that new blocks are compressed, too.
+while the chain is in use. Set `block_compression` first so that new blocks are compressed, too: `run` uses that
+setting for the chain, or the section's for a chain the configuration does not list, unless `--compression` says
+otherwise. It refuses to compress blocks while new blocks are stored uncompressed, or the other way round, unless it
+is given `--allow-mismatch`, since new blocks would otherwise leave the cache stored 2 ways again. Blocks that are
+already compressed keep their zstd level.
 
 Before running it, make sure that every node that uses the chain runs a version of `graph-node` that can read
 compressed blocks, and that the database user `graphman` connects as owns the chain's `blocks` table, since only
@@ -488,7 +492,11 @@ blocks again. `shrink` then gives back to the disk whatever space that leaves fr
 `run` has these options:
 
 - `--compression`: how to store the blocks, see `block_compression`; `none` uncompresses compressed blocks.
-  The default is `zstd:1`
+  The default continues an unfinished run that compresses at its own level when the chain's `block_compression`
+  compresses, too; otherwise it is the chain's `block_compression`, and when that is `none`, `--compression` has to
+  be given, so that uncompressing blocks always needs `--compression none`
+- `--allow-mismatch`: use `--compression` even when it compresses blocks that `block_compression` stores
+  uncompressed for the chain, or the other way round, which `run` otherwise refuses to do
 - `--max-rate`: how many MB of WAL the server may write per second at most. The default is 20
 - `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is 50, or the size of the
   index of the TOAST table of the `blocks` table if that is bigger, since each `VACUUM` reads all of that index.
@@ -500,12 +508,14 @@ blocks again. `shrink` then gives back to the disk whatever space that leaves fr
 `shrink` has these options:
 
 - `--compression`: store the blocks that move this way, so that `zstd:1` compresses uncompressed blocks and
-  `none` uncompresses compressed ones. Without it, blocks move as they are stored
+  `none` uncompresses compressed ones. Without it, blocks move as they are stored. Unless `--allow-mismatch` is
+  given, it has to compress when the chain's `block_compression` does, and not compress when it does not
 - `--max-rate` and `--max-wal-backlog`: as for `run`, with the same defaults
 
 ### EXAMPLES
 
-Compress all blocks for mainnet, and then give the space that freed back to the disk:
+With `block_compression = "zstd:1"` set for mainnet, compress all its blocks, and then give the space that freed
+back to the disk:
 
     graphman --config config.toml chain compress-blocks mainnet run
     graphman --config config.toml chain compress-blocks mainnet shrink
