@@ -70,8 +70,8 @@ impl CompressBlocksReporter for Reporter {
 }
 
 /// How `run` stores the blocks of `chain`: as `--compression` says, or like
-/// an `unfinished` run that compresses as the configuration does, so that it
-/// continues instead of starting over, or else as the configuration says
+/// an `unfinished` run that compresses when the configuration does too, so
+/// that it continues instead of starting over, or else as the configuration says
 pub fn run_compression(
     chain: &str,
     requested: Option<BlockCompression>,
@@ -81,10 +81,11 @@ pub fn run_compression(
 ) -> Result<BlockCompression, Error> {
     let compression = match (requested, unfinished) {
         (Some(compression), _) => compression,
-        (None, Some(earlier)) if compresses(earlier) == compresses(configured) => earlier,
+        (None, Some(earlier)) if compresses(earlier) && compresses(configured) => earlier,
         (None, _) if compresses(configured) => configured,
         (None, earlier) => {
             let continuing = earlier
+                .filter(|earlier| compresses(*earlier))
                 .map(|earlier| {
                     format!(
                         "; an unfinished run stores blocks with {earlier}, which \
@@ -306,7 +307,9 @@ mod tests {
         // It keeps its own level, since a new one would start over from the
         // first block
         assert_eq!(zstd1, run(zstd3, zstd1).unwrap());
-        assert_eq!(none, run(none, none).unwrap());
+        // but uncompressing still has to be asked for
+        let err = run(none, none).unwrap_err().to_string();
+        assert!(err.contains("`--compression none`"), "got: {err}");
         // One that went the other way starts over as the configuration says
         assert_eq!(zstd3, run(zstd3, none).unwrap());
         let err = run(none, zstd1).unwrap_err().to_string();
