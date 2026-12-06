@@ -1626,6 +1626,7 @@ async fn main() -> anyhow::Result<()> {
                         check_matches_config, run, run_compression, shrink, status,
                     };
                     let configured = ctx.config.chains.block_compression(&chain_name);
+                    let chain_store = ctx.chain_store(&chain_name).await?;
                     match method {
                         Run {
                             compression,
@@ -1641,7 +1642,6 @@ async fn main() -> anyhow::Result<()> {
                                 configured,
                                 allow_mismatch,
                             )?;
-                            let chain_store = ctx.chain_store(&chain_name).await?;
                             run(
                                 chain_store,
                                 compression,
@@ -1652,7 +1652,7 @@ async fn main() -> anyhow::Result<()> {
                             )
                             .await
                         }
-                        Status => status(ctx.chain_store(&chain_name).await?).await,
+                        Status => status(chain_store).await,
                         Shrink {
                             compression,
                             allow_mismatch,
@@ -1667,7 +1667,6 @@ async fn main() -> anyhow::Result<()> {
                                     allow_mismatch,
                                 )?;
                             }
-                            let chain_store = ctx.chain_store(&chain_name).await?;
                             shrink(chain_store, compression, max_rate, max_wal_backlog).await
                         }
                     }
