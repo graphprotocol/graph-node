@@ -566,6 +566,15 @@ impl ChainSection {
         Ok(())
     }
 
+    /// How new blocks for `chain` are stored: as the chain says, or as the
+    /// section says for chains that do not say or are not listed
+    pub fn block_compression(&self, chain: &str) -> BlockCompression {
+        self.chains
+            .get(chain)
+            .and_then(|chain| chain.block_compression)
+            .unwrap_or(self.block_compression)
+    }
+
     fn from_opt(opt: &Opt) -> Result<Self> {
         let ingestor = opt.node_id.clone();
         let mut chains = BTreeMap::new();
@@ -1684,6 +1693,11 @@ mod tests {
         assert_eq!("zstd:1", compression(&sect, "mainnet"));
         assert_eq!("none", compression(&sect, "sepolia"));
         assert_eq!("zstd:3", compression(&sect, "base"));
+
+        // What graphman uses, which falls back to the section for chains
+        // that are not listed
+        assert_eq!("zstd:3", sect.block_compression("base").to_string());
+        assert_eq!("zstd:1", sect.block_compression("unlisted").to_string());
 
         // The setting looks the same when the configuration is printed
         let json = graph::prelude::serde_json::to_value(&sect.chains["base"]).unwrap();

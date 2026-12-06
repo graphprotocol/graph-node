@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use graph::prelude::anyhow::Error;
+use graph::prelude::anyhow::{Error, bail};
 use graph_store_postgres::{
     BlockCompression, ChainStore, CompressBlocksProgress, CompressBlocksReporter,
     CompressBlocksRequest, CompressBlocksStatus, ShrinkBlocksRequest,
@@ -67,6 +67,51 @@ impl CompressBlocksReporter for Reporter {
             );
         }
     }
+}
+
+/// How `run` stores the blocks of `chain`: as `--compression` says, or else
+/// as the configuration stores new blocks for it
+pub fn run_compression(
+    chain: &str,
+    requested: Option<BlockCompression>,
+    configured: BlockCompression,
+    allow_mismatch: bool,
+) -> Result<BlockCompression, Error> {
+    let compression = match requested {
+        Some(compression) => compression,
+        None if configured != BlockCompression::None => configured,
+        None => bail!(
+            "the configuration stores new blocks for {chain} uncompressed; set \
+             `block_compression` for it first, or pass `--compression none` to uncompress \
+             the blocks in the cache"
+        ),
+    };
+    check_matches_config(chain, compression, configured, allow_mismatch)?;
+    Ok(compression)
+}
+
+/// Refuse to store the blocks of `chain` with `compression` when the
+/// configuration stores new blocks differently, unless `allow_mismatch`
+/// is set, since new blocks would make the block cache mixed again
+pub fn check_matches_config(
+    chain: &str,
+    compression: BlockCompression,
+    configured: BlockCompression,
+    allow_mismatch: bool,
+) -> Result<(), Error> {
+    if compression == configured {
+        return Ok(());
+    }
+    if !allow_mismatch {
+        bail!(
+            "the configuration stores new blocks for {chain} with {configured}, so storing the \
+             blocks in the cache with {compression} would leave them stored differently from \
+             new ones; set `block_compression = \"{compression}\"` for {chain} first, or pass \
+             `--allow-mismatch`"
+        );
+    }
+    println!("new blocks for {chain} are still stored with {configured} as the configuration says");
+    Ok(())
 }
 
 pub async fn run(
@@ -168,5 +213,53 @@ fn left_as_they_were(progress: &CompressBlocksProgress) {
             "{} blocks were left as they were since they were locked or changed each time",
             progress.skipped
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_stores_blocks_as_the_configuration_does() {
+        let none = BlockCompression::None;
+        let zstd1: BlockCompression = "zstd:1".parse().unwrap();
+        let zstd3: BlockCompression = "zstd:3".parse().unwrap();
+        let run = |requested, configured, allow_mismatch| {
+            run_compression("mainnet", requested, configured, allow_mismatch)
+        };
+        let refusal = |requested, configured| {
+            run(requested, configured, false)
+                .expect_err("run should refuse")
+                .to_string()
+        };
+
+        // Without --compression, blocks are stored like new blocks
+        assert_eq!(zstd3, run(None, zstd3, false).unwrap());
+        // which does not uncompress blocks just because the setting is missing
+        assert!(refusal(None, none).contains("--compression none"));
+
+        // An explicit --compression that agrees with the configuration,
+        // including 'none' to undo compressing
+        assert_eq!(zstd3, run(Some(zstd3), zstd3, false).unwrap());
+        assert_eq!(none, run(Some(none), none, false).unwrap());
+
+        // One that disagrees needs --allow-mismatch
+        assert!(refusal(Some(zstd1), zstd3).contains("--allow-mismatch"));
+        assert!(refusal(Some(zstd1), none).contains("--allow-mismatch"));
+        assert!(refusal(Some(none), zstd1).contains("--allow-mismatch"));
+        assert_eq!(zstd1, run(Some(zstd1), zstd3, true).unwrap());
+        assert_eq!(none, run(Some(none), zstd1, true).unwrap());
+    }
+
+    #[test]
+    fn shrink_keeps_moved_blocks_like_new_ones() {
+        let none = BlockCompression::None;
+        let zstd1: BlockCompression = "zstd:1".parse().unwrap();
+
+        assert!(check_matches_config("mainnet", zstd1, zstd1, false).is_ok());
+        let err = check_matches_config("mainnet", zstd1, none, false).unwrap_err();
+        assert!(err.to_string().contains("--allow-mismatch"), "got: {err}");
+        assert!(check_matches_config("mainnet", zstd1, none, true).is_ok());
     }
 }

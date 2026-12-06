@@ -629,9 +629,14 @@ pub enum CompressBlocksCommand {
     /// did not finish
     Run {
         /// How to store the blocks, see 'block_compression' in config.md;
-        /// 'none' uncompresses blocks
-        #[clap(long, default_value = "zstd:1")]
-        compression: BlockCompression,
+        /// 'none' uncompresses blocks. By default, as the chain's
+        /// 'block_compression' says
+        #[clap(long)]
+        compression: Option<BlockCompression>,
+        /// Store the blocks with --compression even though the
+        /// configuration stores new blocks for the chain differently
+        #[clap(long, requires = "compression")]
+        allow_mismatch: bool,
         /// How many MB of WAL to write per second at most
         #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
         max_rate: u64,
@@ -658,6 +663,10 @@ pub enum CompressBlocksCommand {
         /// they are stored
         #[clap(long)]
         compression: Option<BlockCompression>,
+        /// Store the blocks that move with --compression even though the
+        /// configuration stores new blocks for the chain differently
+        #[clap(long, requires = "compression")]
+        allow_mismatch: bool,
         /// How many MB of WAL to write per second at most
         #[clap(long, default_value = "20", value_parser = clap::value_parser!(u64).range(1..))]
         max_rate: u64,
@@ -1613,16 +1622,26 @@ async fn main() -> anyhow::Result<()> {
                 }
                 CompressBlocks { chain_name, method } => {
                     use CompressBlocksCommand::*;
-                    use commands::compress_blocks::{run, shrink, status};
-                    let chain_store = ctx.chain_store(&chain_name).await?;
+                    use commands::compress_blocks::{
+                        check_matches_config, run, run_compression, shrink, status,
+                    };
+                    let configured = ctx.config.chains.block_compression(&chain_name);
                     match method {
                         Run {
                             compression,
+                            allow_mismatch,
                             max_rate,
                             vacuum_every,
                             max_wal_backlog,
                             jobs,
                         } => {
+                            let compression = run_compression(
+                                &chain_name,
+                                compression,
+                                configured,
+                                allow_mismatch,
+                            )?;
+                            let chain_store = ctx.chain_store(&chain_name).await?;
                             run(
                                 chain_store,
                                 compression,
@@ -1633,12 +1652,24 @@ async fn main() -> anyhow::Result<()> {
                             )
                             .await
                         }
-                        Status => status(chain_store).await,
+                        Status => status(ctx.chain_store(&chain_name).await?).await,
                         Shrink {
                             compression,
+                            allow_mismatch,
                             max_rate,
                             max_wal_backlog,
-                        } => shrink(chain_store, compression, max_rate, max_wal_backlog).await,
+                        } => {
+                            if let Some(compression) = compression {
+                                check_matches_config(
+                                    &chain_name,
+                                    compression,
+                                    configured,
+                                    allow_mismatch,
+                                )?;
+                            }
+                            let chain_store = ctx.chain_store(&chain_name).await?;
+                            shrink(chain_store, compression, max_rate, max_wal_backlog).await
+                        }
                     }
                 }
                 Truncate { chain_name, force } => {
@@ -1965,5 +1996,50 @@ mod tests {
         // Other commands get --pool-size as it is
         let status = ["chain", "compress-blocks", "mainnet", "status"];
         assert_eq!(Some(3), pool_size(&status));
+    }
+
+    #[test]
+    fn compress_blocks_compression_defaults_to_the_configuration() {
+        let parse = |args: &[&str]| {
+            let base = [
+                "graphman",
+                "--config",
+                "config.toml",
+                "chain",
+                "compress-blocks",
+            ];
+            Opt::try_parse_from(base.iter().chain(args)).map(|opt| match opt.cmd {
+                Command::Chain(ChainCommand::CompressBlocks { method, .. }) => method,
+                _ => unreachable!("not a compress-blocks command"),
+            })
+        };
+
+        // Without --compression, graphman takes it from the configuration
+        assert!(matches!(
+            parse(&["mainnet", "run"]).unwrap(),
+            CompressBlocksCommand::Run {
+                compression: None,
+                allow_mismatch: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "mainnet",
+                "run",
+                "--compression",
+                "none",
+                "--allow-mismatch"
+            ])
+            .unwrap(),
+            CompressBlocksCommand::Run {
+                compression: Some(BlockCompression::None),
+                allow_mismatch: true,
+                ..
+            }
+        ));
+        // --allow-mismatch means nothing without --compression
+        assert!(parse(&["mainnet", "run", "--allow-mismatch"]).is_err());
+        assert!(parse(&["mainnet", "shrink", "--allow-mismatch"]).is_err());
     }
 }
