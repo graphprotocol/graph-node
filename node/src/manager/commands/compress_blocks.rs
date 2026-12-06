@@ -90,28 +90,44 @@ pub fn run_compression(
     Ok(compression)
 }
 
-/// Refuse to store the blocks of `chain` with `compression` when the
-/// configuration stores new blocks differently, unless `allow_mismatch`
-/// is set, since new blocks would make the block cache mixed again
+/// Refuse to compress the blocks of `chain` when the configuration stores
+/// new blocks uncompressed, or the other way round, unless `allow_mismatch`
+/// is set. Levels don't matter since compressed blocks keep theirs
 pub fn check_matches_config(
     chain: &str,
     compression: BlockCompression,
     configured: BlockCompression,
     allow_mismatch: bool,
 ) -> Result<(), Error> {
-    if compression == configured {
+    if compresses(compression) == compresses(configured) {
         return Ok(());
     }
     if !allow_mismatch {
         bail!(
-            "the configuration stores new blocks for {chain} with {configured}, so storing the \
-             blocks in the cache with {compression} would leave them stored differently from \
-             new ones; set `block_compression = \"{compression}\"` for {chain} first, or pass \
-             `--allow-mismatch`"
+            "the configuration stores new blocks for {chain} {}, so storing the blocks in the \
+             cache {} would leave them stored differently from new ones; set \
+             `block_compression = \"{compression}\"` for {chain} first, or pass \
+             `--allow-mismatch`",
+            stored(configured),
+            stored(compression)
         );
     }
-    println!("new blocks for {chain} are still stored with {configured} as the configuration says");
+    println!(
+        "new blocks for {chain} are still stored {} as the configuration says",
+        stored(configured)
+    );
     Ok(())
+}
+
+fn compresses(compression: BlockCompression) -> bool {
+    compression != BlockCompression::None
+}
+
+fn stored(compression: BlockCompression) -> String {
+    match compression {
+        BlockCompression::None => "uncompressed".to_string(),
+        BlockCompression::Zstd(_) => format!("with {compression}"),
+    }
 }
 
 pub async fn run(
@@ -244,8 +260,11 @@ mod tests {
         assert_eq!(zstd3, run(Some(zstd3), zstd3, false).unwrap());
         assert_eq!(none, run(Some(none), none, false).unwrap());
 
-        // One that disagrees needs --allow-mismatch
-        assert!(refusal(Some(zstd1), zstd3).contains("--allow-mismatch"));
+        // A different level is fine since blocks keep the level they have
+        assert_eq!(zstd1, run(Some(zstd1), zstd3, false).unwrap());
+
+        // Compressing when new blocks are not, or the other way round,
+        // needs --allow-mismatch
         assert!(refusal(Some(zstd1), none).contains("--allow-mismatch"));
         assert!(refusal(Some(none), zstd1).contains("--allow-mismatch"));
         assert_eq!(zstd1, run(Some(zstd1), zstd3, true).unwrap());
@@ -258,6 +277,8 @@ mod tests {
         let zstd1: BlockCompression = "zstd:1".parse().unwrap();
 
         assert!(check_matches_config("mainnet", zstd1, zstd1, false).is_ok());
+        let zstd3: BlockCompression = "zstd:3".parse().unwrap();
+        assert!(check_matches_config("mainnet", zstd1, zstd3, false).is_ok());
         let err = check_matches_config("mainnet", zstd1, none, false).unwrap_err();
         assert!(err.to_string().contains("--allow-mismatch"), "got: {err}");
         assert!(check_matches_config("mainnet", zstd1, none, true).is_ok());

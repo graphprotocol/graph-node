@@ -133,8 +133,8 @@ uncompressed until that succeeds.
 
 Only blocks that are written after changing this setting are affected; blocks
 that are already in the cache can be read regardless of the setting. They can be
-compressed with `graphman chain compress-blocks`, which stores them the way this
-setting says. Before
+compressed with `graphman chain compress-blocks`, which uses this setting unless
+told otherwise. Blocks that are already compressed keep their zstd level. Before
 setting this to anything other than `"none"`, all nodes must run a version of
 `graph-node` that can read compressed blocks, as older versions will fetch
 compressed blocks from the chain's provider again each time they need them.

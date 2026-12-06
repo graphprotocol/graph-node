@@ -633,8 +633,8 @@ pub enum CompressBlocksCommand {
         /// 'block_compression' says
         #[clap(long)]
         compression: Option<BlockCompression>,
-        /// Store the blocks with --compression even though the
-        /// configuration stores new blocks for the chain differently
+        /// Use --compression even when it compresses blocks that the
+        /// configuration stores uncompressed, or the other way round
         #[clap(long, requires = "compression")]
         allow_mismatch: bool,
         /// How many MB of WAL to write per second at most
@@ -663,8 +663,8 @@ pub enum CompressBlocksCommand {
         /// they are stored
         #[clap(long)]
         compression: Option<BlockCompression>,
-        /// Store the blocks that move with --compression even though the
-        /// configuration stores new blocks for the chain differently
+        /// Use --compression even when it compresses blocks that the
+        /// configuration stores uncompressed, or the other way round
         #[clap(long, requires = "compression")]
         allow_mismatch: bool,
         /// How many MB of WAL to write per second at most

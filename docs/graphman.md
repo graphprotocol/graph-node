@@ -387,10 +387,11 @@ Inspect all blocks after block `13000000`:
 
 The `block_compression` setting (see [config.md](config.md)) only affects blocks that are written after it has
 been set. The `compress-blocks` command compresses the blocks that are already in the block cache. It can be run
-while the chain is in use. Set `block_compression` first so that new blocks are compressed, too: `run` stores the
-blocks the way that setting says for the chain unless `--compression` says otherwise, and refuses to store them
-differently from new blocks unless it is given `--allow-mismatch`, since new blocks would otherwise leave the cache
-stored 2 ways again.
+while the chain is in use. Set `block_compression` first so that new blocks are compressed, too: `run` uses that
+setting for the chain, or the section's for a chain the configuration does not list, unless `--compression` says
+otherwise. It refuses to compress blocks while new blocks are stored uncompressed, or the other way round, unless it
+is given `--allow-mismatch`, since new blocks would otherwise leave the cache stored 2 ways again. Blocks that are
+already compressed keep their zstd level.
 
 Before running it, make sure that every node that uses the chain runs a version of `graph-node` that can read
 compressed blocks, and that the database user `graphman` connects as owns the chain's `blocks` table, since only
@@ -492,8 +493,8 @@ blocks again. `shrink` then gives back to the disk whatever space that leaves fr
 
 - `--compression`: how to store the blocks, see `block_compression`; `none` uncompresses compressed blocks.
   The default is the chain's `block_compression`; when that is `none`, `--compression` has to be given
-- `--allow-mismatch`: store the blocks with `--compression` even though `block_compression` stores new blocks
-  for the chain differently, which `run` otherwise refuses to do
+- `--allow-mismatch`: use `--compression` even when it compresses blocks that `block_compression` stores
+  uncompressed for the chain, or the other way round, which `run` otherwise refuses to do
 - `--max-rate`: how many MB of WAL the server may write per second at most. The default is 20
 - `--vacuum-every`: run `VACUUM` after rewriting this many GB of blocks. The default is 50, or the size of the
   index of the TOAST table of the `blocks` table if that is bigger, since each `VACUUM` reads all of that index.
@@ -505,8 +506,8 @@ blocks again. `shrink` then gives back to the disk whatever space that leaves fr
 `shrink` has these options:
 
 - `--compression`: store the blocks that move this way, so that `zstd:1` compresses uncompressed blocks and
-  `none` uncompresses compressed ones. Without it, blocks move as they are stored. It has to agree with the
-  chain's `block_compression` unless `--allow-mismatch` is given
+  `none` uncompresses compressed ones. Without it, blocks move as they are stored. Unless `--allow-mismatch` is
+  given, it has to compress when the chain's `block_compression` does, and not compress when it does not
 - `--max-rate` and `--max-wal-backlog`: as for `run`, with the same defaults
 
 ### EXAMPLES
