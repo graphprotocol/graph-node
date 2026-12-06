@@ -2004,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn compress_blocks_compression_defaults_to_the_configuration() {
+    fn compress_blocks_parses_compression_and_allow_mismatch() {
         let parse = |args: &[&str]| {
             let base = [
                 "graphman",
@@ -2019,7 +2019,7 @@ mod tests {
             })
         };
 
-        // Without --compression, graphman takes it from the configuration
+        // Without --compression, `main` works it out from the configuration
         assert!(matches!(
             parse(&["mainnet", "run"]).unwrap(),
             CompressBlocksCommand::Run {
