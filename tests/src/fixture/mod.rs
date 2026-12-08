@@ -233,8 +233,10 @@ impl TestContext {
 
     pub async fn start_and_sync_to(&self, stop_block: BlockPtr) {
         // In case the subgraph has been previously started.
-        self.provider
+        let _ = self
+            .provider
             .stop_subgraph(self.deployment.cheap_clone())
+            .await
             .await;
 
         self.provider
@@ -256,8 +258,10 @@ impl TestContext {
 
     pub async fn start_and_sync_to_error(&self, stop_block: BlockPtr) -> SubgraphError {
         // In case the subgraph has been previously started.
-        self.provider
+        let _ = self
+            .provider
             .stop_subgraph(self.deployment.cheap_clone())
+            .await
             .await;
 
         self.provider

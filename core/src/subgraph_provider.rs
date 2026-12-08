@@ -3,12 +3,15 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 use graph::{
     cheap_clone::CheapClone as _,
     components::{
-        metrics::subgraph::SubgraphCountMetric, store::DeploymentLocator,
-        subgraph::SubgraphInstanceManager,
+        metrics::subgraph::SubgraphCountMetric,
+        store::DeploymentLocator,
+        subgraph::{SubgraphInstanceManager, SubgraphStopped},
     },
+    futures03::FutureExt as _,
     log::factory::LoggerFactory,
+    tokio_util::sync::CancellationToken,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use slog::debug;
 
 /// Starts and stops subgraph deployments.
@@ -25,6 +28,11 @@ pub struct SubgraphProvider {
     ///
     /// Used to ignore duplicate start requests and to stop active start request tasks.
     assignments: SubgraphAssignments,
+
+    /// Cancelled when a pending stop of a deployment has finished. Starting
+    /// the deployment waits for it, as it would otherwise pick up the
+    /// writer that the stop shuts down.
+    pending_stops: Arc<Mutex<HashMap<DeploymentLocator, CancellationToken>>>,
 }
 
 impl SubgraphProvider {
@@ -49,6 +57,7 @@ impl SubgraphProvider {
             count_metrics,
             instance_manager,
             assignments: SubgraphAssignments::new(),
+            pending_stops: Default::default(),
         }
     }
 }
@@ -67,6 +76,7 @@ impl SubgraphInstanceManager for SubgraphProvider {
         }
 
         self.count_metrics.deployment_count.inc();
+        let pending_stop = self.pending_stops.lock().remove(&loc);
 
         let handle = tokio::spawn({
             let instance_manager = self.instance_manager.cheap_clone();
@@ -74,6 +84,9 @@ impl SubgraphInstanceManager for SubgraphProvider {
             let start_instant = Instant::now();
 
             async move {
+                if let Some(pending_stop) = pending_stop {
+                    pending_stop.cancelled().await;
+                }
                 debug!(logger, "Starting subgraph");
 
                 instance_manager.start_subgraph(loc, stop_block).await;
@@ -87,7 +100,7 @@ impl SubgraphInstanceManager for SubgraphProvider {
         self.assignments.add(loc, handle)
     }
 
-    async fn stop_subgraph(&self, loc: DeploymentLocator) {
+    async fn stop_subgraph(&self, loc: DeploymentLocator) -> SubgraphStopped {
         let logger = self
             .logger_factory
             .subgraph_logger(&loc)
@@ -97,14 +110,23 @@ impl SubgraphInstanceManager for SubgraphProvider {
 
         let Some(handle) = self.assignments.take(&loc) else {
             debug!(logger, "Subgraph is not started");
-            return;
+            return graph::futures03::future::ok(()).boxed();
         };
 
         handle.abort();
         self.count_metrics.deployment_count.dec();
 
-        self.instance_manager.stop_subgraph(loc).await;
-        debug!(logger, "Subgraph stopped");
+        let stopped = self.instance_manager.stop_subgraph(loc.cheap_clone()).await;
+        let done = CancellationToken::new();
+        self.pending_stops.lock().insert(loc, done.clone());
+        let (done, pending_stops) = (done.drop_guard(), self.pending_stops.cheap_clone());
+        async move {
+            let res = stopped.await;
+            drop(done);
+            pending_stops.lock().retain(|_, stop| !stop.is_cancelled());
+            res
+        }
+        .boxed()
     }
 }
 
@@ -130,5 +152,74 @@ impl SubgraphAssignments {
     /// Removes the subgraph deployment from the list of started subgraph deployments and returns its start request task handle.
     fn take(&self, loc: &DeploymentLocator) -> Option<tokio::task::JoinHandle<()>> {
         self.0.write().remove(loc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use graph::components::store::DeploymentId;
+    use graph::prelude::{DeploymentHash, MetricsRegistry};
+
+    use super::*;
+
+    /// Counts starts; stops finish once `stops_done` is cancelled
+    #[derive(Default)]
+    struct MockInstanceManager {
+        starts: AtomicUsize,
+        stops_done: CancellationToken,
+    }
+
+    #[async_trait::async_trait]
+    impl SubgraphInstanceManager for MockInstanceManager {
+        async fn start_subgraph(self: Arc<Self>, _: DeploymentLocator, _: Option<i32>) {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn stop_subgraph(&self, _: DeploymentLocator) -> SubgraphStopped {
+            let done = self.stops_done.clone();
+            async move {
+                done.cancelled().await;
+                Ok(())
+            }
+            .boxed()
+        }
+    }
+
+    #[graph::test]
+    async fn start_waits_for_pending_stop() {
+        let registry = Arc::new(MetricsRegistry::mock());
+        let logger_factory = LoggerFactory::new(graph::log::discard(), None, registry.clone());
+        let instance_manager = Arc::new(MockInstanceManager::default());
+        let provider = Arc::new(SubgraphProvider::new(
+            &logger_factory,
+            Arc::new(SubgraphCountMetric::new(registry)),
+            instance_manager.clone(),
+        ));
+        let loc = DeploymentLocator::new(DeploymentId(1), DeploymentHash::new("Qm1").unwrap());
+        let starts = || instance_manager.starts.load(Ordering::SeqCst);
+
+        provider
+            .cheap_clone()
+            .start_subgraph(loc.clone(), None)
+            .await;
+        while starts() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let stopped = graph::spawn(provider.stop_subgraph(loc.clone()).await);
+        provider
+            .cheap_clone()
+            .start_subgraph(loc.clone(), None)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(starts(), 1, "the second start waits for the stop");
+
+        instance_manager.stops_done.cancel();
+        stopped.await.unwrap().unwrap();
+        while starts() < 2 {
+            tokio::task::yield_now().await;
+        }
     }
 }
