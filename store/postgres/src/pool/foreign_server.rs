@@ -9,8 +9,9 @@ use graph::{
 
 use std::fmt::Write;
 
-use postgres::config::{Config, Host};
+use tokio_postgres::config::Host;
 
+use crate::conn_config::ConnConfig;
 use crate::primary::NAMESPACE_PUBLIC;
 use crate::{AsyncPgConnection, catalog};
 use crate::{PRIMARY_SHARD, Shard};
@@ -58,14 +59,15 @@ impl ForeignServer {
     }
 
     pub fn new(shard: Shard, postgres_url: &str) -> Result<Self, anyhow::Error> {
-        let config: Config = match postgres_url.parse() {
+        let config: ConnConfig = match postgres_url.parse() {
             Ok(config) => config,
             Err(e) => panic!(
-                "failed to parse Postgres connection string `{}`: {}",
+                "failed to parse Postgres connection string `{}`: {:#}",
                 SafeDisplay(postgres_url),
                 e
             ),
         };
+        let config = config.config();
 
         let host = match config.get_hosts().first() {
             Some(Host::Tcp(host)) => host.to_string(),

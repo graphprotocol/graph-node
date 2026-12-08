@@ -64,6 +64,62 @@ string](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTR
 passing the connection string to Postgres, environment variables embedded
 in the string are expanded.
 
+### Encrypting connections with TLS
+
+`graph-node` uses TLS for its connections to Postgres as the connection
+string's `sslmode` asks, with the meanings of
+[libpq](https://www.postgresql.org/docs/current/libpq-ssl.html#LIBPQ-SSL-PROTECTION).
+That covers every connection made with a `connection` string or
+`--postgres-url`: the connection pools of shards and replicas, and the
+listeners for Postgres notifications. For example:
+
+```toml
+connection = "postgresql://graph:${PGPASSWORD}@primary/graph?sslmode=verify-full&sslrootcert=/etc/graph-node/db-ca.pem"
+```
+
+| `sslmode`          | TLS                                                                                     | The server's certificate                                    |
+| ------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `disable`          | never                                                                                   |                                                             |
+| `allow`            | only when `pg_hba.conf` rejects a connection without it                                 | not checked                                                 |
+| `prefer` (default) | when the server supports it, and without it when `pg_hba.conf` rejects one with it      | not checked                                                 |
+| `require`          | always                                                                                  | not checked; with `sslrootcert`, checked as for `verify-ca` |
+| `verify-ca`        | always                                                                                  | must chain to a certificate in `sslrootcert`                |
+| `verify-full`      | always                                                                                  | as for `verify-ca`, and must name the host of the connection |
+
+- `sslrootcert` is a file with the trusted root certificates in PEM format,
+  or `system` for the system's trusted roots. With `system`, `sslmode`
+  defaults to `verify-full` and cannot be weaker.
+- `verify-full` checks the certificate against `host`, also when `hostaddr`
+  gives the address to connect to. Without `host`, the address is the name
+  for TLS, and `verify-full` is not allowed.
+- `sslmode` does not apply to Unix-domain sockets, unless `hostaddr` is
+  set, which makes the connection go over TCP.
+- The certificate files are read for each new connection, so that replaced
+  files take effect without a restart.
+- `graph-node` checks the connection strings of shards and replicas when it
+  starts, and refuses to start if one is invalid.
+
+Unlike libpq, `graph-node`:
+
+- reads no default certificate files from `~/.postgresql` and no
+  `PGSSLMODE` or other `PGSSL*` environment variables. It logs a warning
+  at startup when such a variable is set;
+- does not check the certificate in `allow` and `prefer`. libpq checks it
+  there when `sslrootcert` is set, but connects without TLS if the check
+  fails;
+- in `allow` and `prefer`, tries the other way only when `pg_hba.conf`
+  rejects the connection (SQLSTATE 28000), not after other errors like a
+  wrong password or a failed TLS handshake. With several hosts, it
+  decides on the error from the last host, and then tries all hosts again;
+- needs a host name, not a socket path, in `host` for TLS when `hostaddr`
+  is set, and fails otherwise;
+- for a host that is an IP address, accepts only a certificate that names
+  the address in its subject alternative names. libpq also accepts the
+  address as the certificate's common name;
+- does not support `sslnegotiation=direct` and client certificates
+  (`sslcert`, `sslkey`) yet, and rejects other libpq TLS parameters, like
+  `sslcrl` or `sslpassword`, as unknown.
+
 ### Setting the `pool_size`
 
 Each shard must indicate how many database connections each `graph-node`

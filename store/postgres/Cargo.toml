@@ -25,6 +25,9 @@ lru_time_cache = "0.11"
 postgres = "0.19.1"
 openssl = { version = "0.10.80", features = ["vendored"] }
 postgres-openssl = "0.5.3"
+openssl-probe = "0.1.5"
+percent-encoding = "2.3.2"
+tokio-postgres = "0.7.18"
 rand.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -44,6 +47,7 @@ parquet = { workspace = true }
 
 [dev-dependencies]
 clap.workspace = true
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

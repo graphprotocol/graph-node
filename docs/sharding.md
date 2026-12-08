@@ -34,7 +34,17 @@ tables to achieve this. It uses the connection information from the
 configuration file for that which requires that the `connection` string for
 each shard is in the form `postgres://USER:PASSWORD@HOST[:PORT]/DB` since
 `graph-node` needs to parse the connection string to extract these
-components.
+components. The database servers make these connections with their own libpq
+defaults: the [TLS parameters](./config.md#encrypting-connections-with-tls)
+of the `connection` string, like `sslmode`, do not apply to them. To use TLS
+settings for them, add them to the foreign server on each shard, with
+certificate files on that database server; `graph-node` keeps such options
+when it updates the foreign servers:
+
+```sql
+alter server shard_<name>
+  options (add sslmode 'verify-full', add sslrootcert '/path/on/the/db/server/ca.pem');
+```
 
 Before setting up sharding, it is important to make sure that the shards can
 talk to each other. That requires in particular that firewall rules allow

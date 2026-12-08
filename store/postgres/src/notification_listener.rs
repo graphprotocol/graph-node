@@ -3,10 +3,8 @@ use diesel::sql_types::Text;
 use graph::prelude::tokio::sync::mpsc::error::SendTimeoutError;
 use graph::util::backoff::ExponentialBackoff;
 use lazy_static::lazy_static;
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use postgres::Notification;
 use postgres::{Client, fallible_iterator::FallibleIterator};
-use postgres_openssl::MakeTlsConnector;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -18,6 +16,7 @@ use graph::prelude::serde_json;
 use graph::prelude::*;
 
 use crate::AsyncPgConnection;
+use crate::conn_config::ConnConfig;
 
 #[cfg(debug_assertions)]
 lazy_static::lazy_static! {
@@ -107,7 +106,7 @@ impl NotificationListener {
         Arc<AtomicBool>,
         Arc<Barrier>,
     ) {
-        /// Connect to the database at `postgres_url` and do a `LISTEN
+        /// Connect to the database with `config` and do a `LISTEN
         /// {channel_name}`. If that fails, retry with exponential backoff
         /// with a delay between 1s and 32s
         ///
@@ -118,26 +117,21 @@ impl NotificationListener {
         /// do not unduly block everything.
         fn connect_and_listen(
             logger: &Logger,
-            postgres_url: &str,
+            config: &ConnConfig,
             channel_name: &str,
             barrier: Option<&Barrier>,
         ) -> Client {
             let mut backoff =
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(30));
             loop {
-                let mut builder = SslConnector::builder(SslMethod::tls())
-                    .expect("unable to create SslConnector builder");
-                builder.set_verify(SslVerifyMode::NONE);
-                let connector = MakeTlsConnector::new(builder.build());
-
-                let res = Client::connect(postgres_url, connector).and_then(|mut conn| {
+                let res = config.connect_sync().and_then(|mut conn| {
                     conn.execute(format!("LISTEN {}", channel_name).as_str(), &[])?;
                     Ok(conn)
                 });
                 barrier.map(|barrier| barrier.wait());
                 match res {
                     Err(e) => {
-                        error!(logger, "Failed to connect notification listener: {}", e;
+                        error!(logger, "Failed to connect notification listener: {:#}", e;
                                        "attempt" => backoff.attempt,
                                        "retry_delay_s" => backoff.delay().as_secs());
                         backoff.sleep();
@@ -148,6 +142,10 @@ impl NotificationListener {
                 }
             }
         }
+
+        let config: ConnConfig = postgres_url
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid Postgres connection string: {e:#}"));
 
         let logger = logger.new(o!(
             "component" => "NotificationListener",
@@ -174,24 +172,15 @@ impl NotificationListener {
             // We exit the process on panic so unwind safety is irrelevant.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let mut connected = true;
-                let mut conn = connect_and_listen(
-                    &logger,
-                    postgres_url.as_str(),
-                    &channel_name.0,
-                    Some(barrier.as_ref()),
-                );
+                let mut conn =
+                    connect_and_listen(&logger, &config, &channel_name.0, Some(barrier.as_ref()));
 
                 let mut max_queue_size_seen = 0;
 
                 // Read notifications until the thread is to be terminated
                 while !terminate.load(Ordering::SeqCst) {
                     if !connected {
-                        conn = connect_and_listen(
-                            &logger,
-                            postgres_url.as_str(),
-                            &channel_name.0,
-                            None,
-                        );
+                        conn = connect_and_listen(&logger, &config, &channel_name.0, None);
                         debug!(logger, "Reconnected notification listener");
                         connected = true;
                     }
