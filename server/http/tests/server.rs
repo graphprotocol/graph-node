@@ -178,7 +178,7 @@ mod test {
         let query_runner = Arc::new(TestGraphQlRunner);
         let server = HyperGraphQLServer::new(&logger_factory, query_runner);
         let server_handle = server
-            .start(8007)
+            .start(8007, Default::default())
             .await
             .expect("Failed to start GraphQL server");
         while !server_handle.accepting.load(Ordering::SeqCst) {
@@ -213,7 +213,7 @@ mod test {
         let query_runner = Arc::new(TestGraphQlRunner);
         let server = HyperGraphQLServer::new(&logger_factory, query_runner);
         let server_handle = server
-            .start(8002)
+            .start(8002, Default::default())
             .await
             .expect("Failed to start GraphQL server");
         while !server_handle.accepting.load(Ordering::SeqCst) {
@@ -283,7 +283,7 @@ mod test {
         let query_runner = Arc::new(TestGraphQlRunner);
         let server = HyperGraphQLServer::new(&logger_factory, query_runner);
         let server_handle = server
-            .start(8003)
+            .start(8003, Default::default())
             .await
             .expect("Failed to start GraphQL server");
         while !server_handle.accepting.load(Ordering::SeqCst) {
@@ -320,7 +320,7 @@ mod test {
         let query_runner = Arc::new(TestGraphQlRunner);
         let server = HyperGraphQLServer::new(&logger_factory, query_runner);
         let server_handle = server
-            .start(8005)
+            .start(8005, Default::default())
             .await
             .expect("Failed to start GraphQL server");
         while !server_handle.accepting.load(Ordering::SeqCst) {

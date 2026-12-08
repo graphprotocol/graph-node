@@ -9,9 +9,10 @@ use std::sync::Arc;
 use axum::Router;
 use axum::routing::post;
 use graph::prelude::{NodeId, SubgraphRegistrar};
+use graph::tokio_util::sync::CancellationToken;
 use slog::{Logger, info};
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::handlers::{AppState, jsonrpc_handler};
 
@@ -24,9 +25,11 @@ pub enum JsonRpcServerError {
 
 /// Handle to a running JSON-RPC server.
 ///
-/// Dropping this handle does not stop the server. Use `stop()` for graceful shutdown.
+/// Dropping this handle does not stop the server. Cancelling the
+/// `shutdown` token passed to `serve` shuts it down gracefully, and `handle`
+/// completes once it has.
 pub struct JsonRpcServer {
-    notify: Arc<Notify>,
+    pub handle: JoinHandle<()>,
 }
 
 impl JsonRpcServer {
@@ -45,6 +48,7 @@ impl JsonRpcServer {
         registrar: Arc<R>,
         node_id: NodeId,
         logger: Logger,
+        shutdown: CancellationToken,
     ) -> Result<Self, JsonRpcServerError>
     where
         R: SubgraphRegistrar,
@@ -70,26 +74,16 @@ impl JsonRpcServer {
         let addr: SocketAddr = (Ipv4Addr::new(0, 0, 0, 0), port).into();
         let listener = tokio::net::TcpListener::bind(addr).await?;
 
-        let notify = Arc::new(Notify::new());
-        let notify_clone = notify.clone();
-
-        graph::spawn(async move {
+        let handle = graph::spawn(async move {
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-            .with_graceful_shutdown(async move {
-                notify_clone.notified().await;
-            })
+            .with_graceful_shutdown(shutdown.cancelled_owned())
             .await
             .unwrap_or_else(|err| panic!("JSON-RPC server failed: {err}"));
         });
 
-        Ok(Self { notify })
-    }
-
-    /// Stop the server gracefully.
-    pub fn stop(self) {
-        self.notify.notify_one();
+        Ok(Self { handle })
     }
 }

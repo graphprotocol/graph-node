@@ -10,12 +10,13 @@ use axum::routing::get;
 use graph::log::factory::LoggerFactory;
 use graph::prelude::ComponentLoggerConfig;
 use graph::prelude::ElasticComponentLoggerConfig;
+use graph::tokio_util::sync::CancellationToken;
 use graph_store_postgres::ConnectionPool;
 use graph_store_postgres::NotificationSender;
 use graph_store_postgres::Store;
 use graph_store_postgres::graphman::GraphmanStore;
 use slog::{Logger, info};
-use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::GraphmanServerError;
@@ -46,7 +47,7 @@ pub struct GraphmanServerConfig<'a> {
 }
 
 pub struct GraphmanServerManager {
-    notify: Arc<Notify>,
+    pub handle: JoinHandle<()>,
 }
 
 impl GraphmanServer {
@@ -81,7 +82,11 @@ impl GraphmanServer {
         })
     }
 
-    pub async fn start(self, port: u16) -> Result<GraphmanServerManager, GraphmanServerError> {
+    pub async fn start(
+        self,
+        port: u16,
+        shutdown: CancellationToken,
+    ) -> Result<GraphmanServerManager, GraphmanServerError> {
         let Self {
             pool,
             notification_sender,
@@ -125,24 +130,13 @@ impl GraphmanServer {
             .await
             .map_err(|err| GraphmanServerError::Io(err.into()))?;
 
-        let notify = Arc::new(Notify::new());
-        let notify_clone = notify.clone();
-
-        graph::spawn(async move {
+        let handle = graph::spawn(async move {
             axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    notify_clone.notified().await;
-                })
+                .with_graceful_shutdown(shutdown.cancelled_owned())
                 .await
                 .unwrap_or_else(|err| panic!("Failed to start graphman server: {err}"));
         });
 
-        Ok(GraphmanServerManager { notify })
-    }
-}
-
-impl GraphmanServerManager {
-    pub fn stop_server(self) {
-        self.notify.notify_one()
+        Ok(GraphmanServerManager { handle })
     }
 }
