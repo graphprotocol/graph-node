@@ -171,6 +171,8 @@ async fn run_graph_node(
         Some(subgraph_updates_channel),
         prometheus_registry,
         metrics_registry,
+        // `gnd dev` handles Ctrl-C itself and never starts a shutdown
+        Default::default(),
     )
     .await;
     Ok(())

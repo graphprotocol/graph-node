@@ -7,11 +7,11 @@ use graph::{
         store::DeploymentLocator,
         subgraph::{SubgraphInstanceManager, SubgraphStopped},
     },
-    futures03::FutureExt as _,
+    futures03::{FutureExt as _, future::join_all},
     log::factory::LoggerFactory,
     tokio_util::sync::CancellationToken,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use slog::debug;
 
 /// Starts and stops subgraph deployments.
@@ -24,10 +24,11 @@ pub struct SubgraphProvider {
     /// Handles the processing of started subgraph deployments.
     instance_manager: Arc<dyn SubgraphInstanceManager>,
 
-    /// Maintains a list of started subgraphs.
+    /// The started subgraphs with their start request tasks, or `None` once
+    /// the provider is shut down.
     ///
     /// Used to ignore duplicate start requests and to stop active start request tasks.
-    assignments: SubgraphAssignments,
+    assignments: Mutex<Option<HashMap<DeploymentLocator, tokio::task::JoinHandle<()>>>>,
 
     /// Cancelled when a pending stop of a deployment has finished. Starting
     /// the deployment waits for it, as it would otherwise pick up the
@@ -56,7 +57,7 @@ impl SubgraphProvider {
             logger_factory,
             count_metrics,
             instance_manager,
-            assignments: SubgraphAssignments::new(),
+            assignments: Mutex::new(Some(HashMap::new())),
             pending_stops: Default::default(),
         }
     }
@@ -70,7 +71,12 @@ impl SubgraphInstanceManager for SubgraphProvider {
             .subgraph_logger(&loc)
             .new(slog::o!("method" => "start_subgraph"));
 
-        if self.assignments.is_assigned(&loc) {
+        let mut assignments = self.assignments.lock();
+        let Some(assignments) = assignments.as_mut() else {
+            debug!(logger, "Not starting subgraph, shutting down");
+            return;
+        };
+        if assignments.contains_key(&loc) {
             debug!(logger, "Subgraph is already started");
             return;
         }
@@ -97,7 +103,7 @@ impl SubgraphInstanceManager for SubgraphProvider {
             }
         });
 
-        self.assignments.add(loc, handle)
+        assignments.insert(loc, handle);
     }
 
     async fn stop_subgraph(&self, loc: DeploymentLocator) -> SubgraphStopped {
@@ -108,11 +114,37 @@ impl SubgraphInstanceManager for SubgraphProvider {
 
         debug!(logger, "Stopping subgraph");
 
-        let Some(handle) = self.assignments.take(&loc) else {
+        let handle = self
+            .assignments
+            .lock()
+            .as_mut()
+            .and_then(|a| a.remove(&loc));
+        let Some(handle) = handle else {
             debug!(logger, "Subgraph is not started");
             return graph::futures03::future::ok(()).boxed();
         };
 
+        self.stop(loc, handle).await
+    }
+}
+
+impl SubgraphProvider {
+    /// Stop all started subgraphs and ignore start requests from now on
+    pub async fn shutdown(&self) -> Vec<SubgraphStopped> {
+        let started = self.assignments.lock().take().unwrap_or_default();
+        join_all(
+            started
+                .into_iter()
+                .map(|(loc, handle)| self.stop(loc, handle)),
+        )
+        .await
+    }
+
+    async fn stop(
+        &self,
+        loc: DeploymentLocator,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> SubgraphStopped {
         handle.abort();
         self.count_metrics.deployment_count.dec();
 
@@ -127,31 +159,6 @@ impl SubgraphInstanceManager for SubgraphProvider {
             res
         }
         .boxed()
-    }
-}
-
-/// Maintains a list of started subgraph deployments with the handles to their start request tasks.
-struct SubgraphAssignments(RwLock<HashMap<DeploymentLocator, tokio::task::JoinHandle<()>>>);
-
-impl SubgraphAssignments {
-    /// Creates a new empty list of started subgraph deployments.
-    fn new() -> Self {
-        Self(RwLock::new(HashMap::new()))
-    }
-
-    /// Adds a new subgraph deployment to the list of started subgraph deployments.
-    fn add(&self, loc: DeploymentLocator, handle: tokio::task::JoinHandle<()>) {
-        self.0.write().insert(loc, handle);
-    }
-
-    /// Checks if the subgraph deployment is started.
-    fn is_assigned(&self, loc: &DeploymentLocator) -> bool {
-        self.0.read().contains_key(loc)
-    }
-
-    /// Removes the subgraph deployment from the list of started subgraph deployments and returns its start request task handle.
-    fn take(&self, loc: &DeploymentLocator) -> Option<tokio::task::JoinHandle<()>> {
-        self.0.write().remove(loc)
     }
 }
 

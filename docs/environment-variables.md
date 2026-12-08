@@ -323,6 +323,23 @@ those.
   the average execution time of an `eth_call` compared to the cost of a database lookup for a cached result.
   (default: false)
 
+## Shutdown
+
+On the first `SIGTERM` or `SIGINT`, `graph-node` stops accepting
+connections, finishes the requests in flight, stops indexing and writes out
+the changes each subgraph has queued, then exits with code 0. A second
+signal makes it exit right away. To give load balancers time to stop
+sending requests before the ports close, delay the signal, for example with
+a Kubernetes `preStop` sleep.
+
+- `GRAPH_SHUTDOWN_TIMEOUT_SECS`: How long the shutdown may take from the
+  first signal before `graph-node` gives up and exits with code 1. The
+  process manager must wait longer than this before it kills the process;
+  in Kubernetes, `terminationGracePeriodSeconds` (30s by default) must
+  exceed this timeout plus any `preStop` delay. The default is
+  `GRAPH_GRAPHQL_QUERY_TIMEOUT` plus 5s, so that queries in flight can
+  finish, or 25s if no query timeout is set.
+
 ## Log Store Configuration
 
 `graph-node` supports storing and querying subgraph logs through multiple backends: Elasticsearch, Loki, local files, or disabled.

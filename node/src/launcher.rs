@@ -1,6 +1,7 @@
 use std::{
     io::{BufRead, BufReader},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -12,10 +13,10 @@ use graph::components::subgraph::Settings;
 use graph::data::graphql::load_manager::LoadManager;
 use graph::endpoint::EndpointMetrics;
 use graph::env::EnvVars;
-use graph::futures03::future::TryFutureExt;
+use graph::futures03::future::{TryFutureExt, join_all};
 use graph::prelude::*;
 use graph::prometheus::Registry;
-use graph::tokio_util::sync::CancellationToken;
+use graph::tokio_util::{sync::CancellationToken, task::TaskTracker};
 use graph::url::Url;
 use graph_core::polling_monitor::{ArweaveService, IpfsService, arweave_service};
 use graph_graphql::prelude::GraphQlRunner;
@@ -38,6 +39,17 @@ use crate::opt::Opt;
 use crate::store_builder::StoreBuilder;
 
 git_testament!(TESTAMENT);
+
+/// Lets `run` take part in a graceful shutdown. Once `token` is cancelled,
+/// servers stop accepting connections and all subgraphs stop; `tasks`
+/// tracks that work, and `failed` is set if writing out a subgraph's
+/// changes failed.
+#[derive(Clone, Default)]
+pub struct Shutdown {
+    pub token: CancellationToken,
+    pub tasks: TaskTracker,
+    pub failed: Arc<AtomicBool>,
+}
 
 /// Sets up metrics and monitoring
 pub fn setup_metrics(logger: &Logger) -> (Arc<Registry>, Arc<MetricsRegistry>) {
@@ -271,6 +283,7 @@ fn build_subgraph_registrar(
     subscription_manager: Arc<SubscriptionManager>,
     arweave_service: ArweaveService,
     ipfs_service: IpfsService,
+    shutdown: &Shutdown,
 ) -> Arc<
     graph_core::subgraph::SubgraphRegistrar<
         graph_core::subgraph_provider::SubgraphProvider,
@@ -294,21 +307,34 @@ fn build_subgraph_registrar(
         static_filters,
     );
 
-    let subgraph_provider = graph_core::subgraph_provider::SubgraphProvider::new(
+    let subgraph_provider = Arc::new(graph_core::subgraph_provider::SubgraphProvider::new(
         logger_factory,
         sg_count.cheap_clone(),
         Arc::new(subgraph_instance_manager),
-    );
+    ));
 
     // Check version switching mode environment variable
     let version_switching_mode = ENV_VARS.subgraph_version_switching_mode;
 
     // Create named subgraph provider for resolving subgraph name->ID mappings
 
+    // Stop all subgraphs once the shutdown starts
+    shutdown.tasks.spawn({
+        let shutdown = shutdown.clone();
+        let subgraph_provider = subgraph_provider.cheap_clone();
+        async move {
+            shutdown.token.cancelled().await;
+            let stopped = join_all(subgraph_provider.shutdown().await).await;
+            if stopped.iter().any(Result::is_err) {
+                shutdown.failed.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+
     Arc::new(graph_core::subgraph::SubgraphRegistrar::new(
         logger_factory,
         link_resolver,
-        Arc::new(subgraph_provider),
+        subgraph_provider.cheap_clone(),
         network_store.subgraph_store(),
         subscription_manager,
         blockchain_map,
@@ -364,6 +390,7 @@ pub async fn run(
     dev_updates: Option<mpsc::Receiver<(DeploymentHash, SubgraphName)>>,
     prometheus_registry: Arc<Registry>,
     metrics_registry: Arc<MetricsRegistry>,
+    shutdown: Shutdown,
 ) {
     // Log version information
     info!(
@@ -496,9 +523,9 @@ pub async fn run(
         &logger_factory,
     );
 
-    start_graphman_server(opt.graphman_port, graphman_server_config).await;
+    start_graphman_server(opt.graphman_port, graphman_server_config, &shutdown).await;
 
-    let launch_services = |logger: Logger, env_vars: Arc<EnvVars>| async move {
+    let launch_services = |logger: Logger, env_vars: Arc<EnvVars>, shutdown: Shutdown| async move {
         let blockchain_map = build_blockchain_map(
             &logger,
             &config,
@@ -566,6 +593,7 @@ pub async fn run(
             subscription_manager,
             arweave_service,
             ipfs_service,
+            &shutdown,
         );
 
         graph::spawn(
@@ -582,39 +610,37 @@ pub async fn run(
             subgraph_registrar.clone(),
             node_id.clone(),
             logger.clone(),
-            CancellationToken::new(),
+            shutdown.token.clone(),
         )
         .await
         .expect("failed to start JSON-RPC admin server");
-
-        // Let the server run forever.
-        std::mem::forget(json_rpc_server);
+        shutdown.tasks.spawn(json_rpc_server.handle);
 
         // Add the CLI subgraph with a REST request to the admin server.
         if let Some(subgraph) = subgraph {
             deploy_subgraph_from_flag(subgraph, &opt, subgraph_registrar.clone(), node_id.clone());
         }
 
-        // Serve GraphQL queries over HTTP
-        graph::spawn(async move {
-            graphql_server
-                .start(http_port, CancellationToken::new())
+        // Serve GraphQL queries over HTTP, run the index node and metrics
+        // servers. GraphQL and index node servers that fail to start are
+        // ignored, as they have always been
+        let token = shutdown.token.clone();
+        graph::spawn(shutdown.tasks.track_future(async move {
+            let graphql = graphql_server.start(http_port, token.clone()).await;
+            let index_node = index_node_server
+                .start(index_node_port, token.clone())
+                .await;
+            let metrics = metrics_server
+                .start(metrics_port, token)
                 .await
-        });
-
-        // Run the index node server
-        graph::spawn(async move {
-            index_node_server
-                .start(index_node_port, CancellationToken::new())
-                .await
-        });
-
-        graph::spawn(async move {
-            metrics_server
-                .start(metrics_port, CancellationToken::new())
-                .await
-                .expect("Failed to start metrics server")
-        });
+                .expect("Failed to start metrics server");
+            for server in [graphql.ok(), index_node.ok(), Some(metrics)]
+                .into_iter()
+                .flatten()
+            {
+                let _ = server.handle.await;
+            }
+        }));
 
         // If we are in dev mode, watch for subgraph updates
         // And drop and recreate the subgraph when it changes
@@ -632,7 +658,11 @@ pub async fn run(
         }
     };
 
-    graph::spawn(launch_services(logger.clone(), env_vars.cheap_clone()));
+    graph::spawn(launch_services(
+        logger.clone(),
+        env_vars.cheap_clone(),
+        shutdown,
+    ));
 
     spawn_contention_checker(logger.clone());
 
@@ -740,7 +770,11 @@ fn setup_configuration(
     (config, subgraph_settings, fork_base)
 }
 
-async fn start_graphman_server(port: u16, config: Option<GraphmanServerConfig<'_>>) {
+async fn start_graphman_server(
+    port: u16,
+    config: Option<GraphmanServerConfig<'_>>,
+    shutdown: &Shutdown,
+) {
     let Some(config) = config else {
         return;
     };
@@ -748,10 +782,11 @@ async fn start_graphman_server(port: u16, config: Option<GraphmanServerConfig<'_
     let server = GraphmanServer::new(config)
         .unwrap_or_else(|err| panic!("Invalid graphman server configuration: {err:#}"));
 
-    server
-        .start(port, CancellationToken::new())
+    let server = server
+        .start(port, shutdown.token.clone())
         .await
         .unwrap_or_else(|err| panic!("Failed to start graphman server: {err:#}"));
+    shutdown.tasks.spawn(server.handle);
 }
 
 fn make_graphman_server_config<'a>(
