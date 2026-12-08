@@ -464,8 +464,10 @@ Moves the block cache of each chain to `<SHARD>` and keeps the current one as `<
 cache is created.
 
 All chains are checked first; if any can't be switched, the command lists every problem and changes nothing.
-After confirmation, it creates the new block caches, switches all chains in one transaction in the primary,
-and then renames the chains' entries in the shards' `ethereum_networks` tables.
+It then prints what it will do for each chain, with the head block of each `<chain>-old` it reuses, and asks
+for confirmation; declining exits with an error. After that, it creates the new block caches, switches all
+chains in one transaction in the primary, and renames the chains' entries in the shards' `ethereum_networks`
+tables.
 
 - Run `graphman database migrate` first if `<SHARD>` is new.
 - Running `graph-node` processes keep writing to the previous block caches, now `<chain>-old`, and never to

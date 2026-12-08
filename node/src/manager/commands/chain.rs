@@ -344,15 +344,17 @@ pub async fn change_block_cache_shard(
         "Changing block cache shard to {target}; the current block cache of each chain is kept as `<chain>-old`"
     );
     for change in &changes {
-        let next = match change.reuse {
-            Some(_) => format!("reusing `{}-old`", change.name),
+        let next = match &change.reuse {
+            Some(old) => match old.cheap_clone().chain_head_ptr().await? {
+                Some(head) => format!("reusing `{}` (head block {})", old.chain, head.number),
+                None => format!("reusing `{}` (no head block)", old.chain),
+            },
             None => "new block cache".to_string(),
         };
         println!("  {}: from {}, {next}", change.name, change.shard);
     }
     if !force && !prompt_for_confirmation("Proceed?")? {
-        println!("Aborting");
-        return Ok(());
+        bail!("aborted, no chain was changed");
     }
 
     // New block caches are created first and stay unused if the switch fails
