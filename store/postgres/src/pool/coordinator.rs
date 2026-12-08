@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::advisory_lock::with_migration_lock;
-use crate::{PRIMARY_SHARD, Shard};
+use crate::{PRIMARY_SHARD, Shard, retry};
 
 use super::{ConnectionPool, ForeignServer, MigrationCount, PoolInner, PoolRole, PoolState};
 
@@ -138,7 +138,8 @@ impl PoolCoordinator {
     }
 
     /// Setup all pools the coordinator knows about and return the number of
-    /// pools that were successfully set up.
+    /// pools that were successfully set up. Waits for as long as the primary
+    /// is not available.
     ///
     /// # Panics
     ///
@@ -153,7 +154,7 @@ impl PoolCoordinator {
             .cloned()
             .collect::<Vec<_>>();
 
-        let res = self.setup(pools).await;
+        let res = retry::forever(logger, "database_setup", || self.setup(pools.clone())).await;
 
         match res {
             Ok(count) => {
