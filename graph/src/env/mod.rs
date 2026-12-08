@@ -137,6 +137,13 @@ pub struct EnvVars {
     /// Set by the environment variable `GRAPH_KILL_IF_UNRESPONSIVE_TIMEOUT_SECS`
     /// (expressed in seconds). The default value is 10s.
     pub kill_if_unresponsive_timeout: Duration,
+    /// How long a graceful shutdown may take from the first SIGTERM or
+    /// SIGINT. When it takes longer, the node exits with an error.
+    ///
+    /// Set by the environment variable `GRAPH_SHUTDOWN_TIMEOUT_SECS`
+    /// (expressed in seconds). The default is `GRAPH_GRAPHQL_QUERY_TIMEOUT`
+    /// plus 5s if that is set, and 25s otherwise.
+    pub shutdown_timeout: Duration,
     /// Guards public access to POIs in the `index-node`.
     ///
     /// Set by the environment variable `GRAPH_POI_ACCESS_TOKEN`. No default
@@ -288,9 +295,18 @@ pub struct EnvVars {
 impl EnvVars {
     pub fn from_env() -> Result<Self, anyhow::Error> {
         let inner = Inner::init_from_env()?;
-        let graphql = InnerGraphQl::init_from_env()?.into();
+        let graphql: EnvVarsGraphQl = InnerGraphQl::init_from_env()?.into();
         let mapping_handlers = InnerMappingHandlers::init_from_env()?.try_into()?;
         let store = InnerStore::init_from_env()?.try_into()?;
+        // Queries in flight may run for up to the query timeout; the margin
+        // is for subgraph writers that are still busy, closing connections
+        // and writing out logs. Without a query timeout, fit the default
+        // Kubernetes termination grace period of 30s
+        let shutdown_timeout = match (inner.shutdown_timeout_secs, graphql.query_timeout) {
+            (Some(secs), _) => Duration::from_secs(secs),
+            (None, Some(query_timeout)) => query_timeout + Duration::from_secs(5),
+            (None, None) => Duration::from_secs(25),
+        };
         let ipfs_request_timeout = match inner.ipfs_request_timeout {
             Some(timeout) => Duration::from_secs(timeout),
             None => {
@@ -340,6 +356,7 @@ impl EnvVars {
             kill_if_unresponsive_timeout: Duration::from_secs(
                 inner.kill_if_unresponsive_timeout_secs,
             ),
+            shutdown_timeout,
             poi_access_token: inner.poi_access_token,
             subgraph_max_data_sources: inner.subgraph_max_data_sources.0,
             disable_fail_fast: inner.disable_fail_fast.0,
@@ -539,6 +556,8 @@ struct Inner {
     kill_if_unresponsive: EnvVarBoolean,
     #[envconfig(from = "GRAPH_KILL_IF_UNRESPONSIVE_TIMEOUT_SECS", default = "10")]
     kill_if_unresponsive_timeout_secs: u64,
+    #[envconfig(from = "GRAPH_SHUTDOWN_TIMEOUT_SECS")]
+    shutdown_timeout_secs: Option<u64>,
     #[envconfig(from = "GRAPH_POI_ACCESS_TOKEN")]
     poi_access_token: Option<String>,
     #[envconfig(from = "GRAPH_SUBGRAPH_MAX_DATA_SOURCES", default = "1_000_000_000")]

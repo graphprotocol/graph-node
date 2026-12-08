@@ -1829,7 +1829,7 @@ async fn integration_tests() -> anyhow::Result<()> {
         CONFIG.graph_node.log_file.path.display()
     );
 
-    match graph_node_res {
+    match &graph_node_res {
         Ok(_) => {
             status!("graph-node", "Stopped graph-node");
         }
@@ -1849,12 +1849,24 @@ async fn integration_tests() -> anyhow::Result<()> {
     if results.iter().any(|result| !result.success()) {
         Err(anyhow!("Some tests failed"))
     } else {
-        Ok(())
+        graph_node_res
     }
 }
 
+/// Stop graph-node with SIGTERM and check that it shuts down cleanly
 pub async fn stop_graph_node(child: &mut Child) -> anyhow::Result<()> {
-    child.kill().await.context("Failed to kill graph-node")?;
-
+    let pid = child.id().context("graph-node is not running")?;
+    tokio::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await?;
+    let Ok(status) = tokio::time::timeout(Duration::from_secs(60), child.wait()).await else {
+        child.kill().await?;
+        bail!("graph-node did not exit within 60s of SIGTERM");
+    };
+    let status = status?;
+    if !status.success() {
+        bail!("graph-node exited with {status} after SIGTERM");
+    }
     Ok(())
 }

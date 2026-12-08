@@ -41,7 +41,26 @@ pub fn logger(show_debug: bool) -> Logger {
     logger_with_levels(show_debug, ENV_VARS.log_levels.as_deref())
 }
 
+/// How many records the asynchronous log drains buffer; when the buffer is
+/// full, records are dropped and the number dropped is reported
+pub(crate) const LOG_CHANNEL_SIZE: usize = 20_000;
+
 pub fn logger_with_levels(show_debug: bool, levels: Option<&str>) -> Logger {
+    let drain = async_drain(show_debug, levels).build().fuse();
+    Logger::root(drain, o!())
+}
+
+/// Like `logger`, but the returned guard writes out buffered log records
+/// when it is dropped; records logged after that are discarded
+pub fn logger_with_guard(show_debug: bool) -> (Logger, slog_async::AsyncGuard) {
+    let (drain, guard) = async_drain(show_debug, ENV_VARS.log_levels.as_deref()).build_with_guard();
+    (Logger::root(drain.ignore_res(), o!()), guard)
+}
+
+fn async_drain(
+    show_debug: bool,
+    levels: Option<&str>,
+) -> slog_async::AsyncBuilder<impl Drain<Ok = (), Err = Never> + Send + 'static + use<>> {
     let use_color = io::stdout().is_terminal();
     let decorator = slog_term::TermDecorator::new().build();
     let drain = CustomFormat::new(decorator, use_color).fuse();
@@ -56,11 +75,7 @@ pub fn logger_with_levels(show_debug: bool, levels: Option<&str>) -> Logger {
         )
         .parse(levels.unwrap_or(""))
         .build();
-    let drain = slog_async::Async::new(drain)
-        .chan_size(20000)
-        .build()
-        .fuse();
-    Logger::root(drain, o!())
+    slog_async::Async::new(drain).chan_size(LOG_CHANNEL_SIZE)
 }
 
 pub fn discard() -> Logger {
