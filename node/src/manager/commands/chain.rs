@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use diesel::sql_query;
 use diesel_async::AsyncConnection;
-use diesel_async::RunQueryDsl;
 use graph::blockchain::BlockHash;
 use graph::blockchain::BlockPtr;
 use graph::blockchain::ChainIdentifier;
@@ -26,9 +24,8 @@ use graph_store_postgres::BlockStore;
 use graph_store_postgres::ChainStore;
 use graph_store_postgres::PoolCoordinator;
 use graph_store_postgres::Shard;
-use graph_store_postgres::add_chain;
 use graph_store_postgres::find_chain;
-use graph_store_postgres::update_chain_name;
+use graph_store_postgres::switch_chain_storage;
 use graph_store_postgres::{ConnectionPool, command_support::catalog::block_store};
 
 use crate::manager::prompt::prompt_for_confirmation;
@@ -310,48 +307,23 @@ pub async fn change_block_cache_shard(
         None
     };
 
-    if !reuse_existing_backup {
+    let new_chain = if reuse_existing_backup {
+        None
+    } else {
         let chain =
             BlockStore::allocate_chain(&mut conn, &chain_name, &target_shard, &ident).await?;
         store.add_chain_store(&chain, true).await?;
-    }
-
-    let temp_backup_name = format!("{chain_name}-old-temp");
-    if reuse_existing_backup && find_chain(&mut conn, &temp_backup_name).await?.is_some() {
-        bail!(
-            "`{}` already exists. Remove it with `graphman chain remove {}` before changing `{}` to shard `{}`",
-            temp_backup_name,
-            temp_backup_name,
-            chain_name,
-            target_shard,
-        );
-    }
+        Some(chain)
+    };
 
     conn.transaction::<(), StoreError, _>(async |conn| {
-        sql_query(
-            "alter table deployment_schemas drop constraint deployment_schemas_network_fkey;",
+        switch_chain_storage(
+            conn,
+            &chain_name,
+            &canonical_backup_name,
+            new_chain.as_ref(),
         )
-        .execute(conn)
-        .await?;
-
-        if let Some(backup) = existing_backup.as_ref() {
-            update_chain_name(conn, &backup.name, &temp_backup_name).await?;
-        }
-
-        update_chain_name(conn, &chain_name, &canonical_backup_name).await?;
-
-        if reuse_existing_backup {
-            update_chain_name(conn, &temp_backup_name, &chain_name).await?;
-        } else {
-            add_chain(conn, &chain_name, &target_shard, ident.clone()).await?;
-        }
-
-        sql_query(
-            "alter table deployment_schemas add constraint deployment_schemas_network_fkey foreign key (network) references chains(name);",
-        )
-        .execute(conn)
-        .await?;
-        Ok(())
+        .await
     })
     .await?;
 
