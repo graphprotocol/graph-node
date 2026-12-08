@@ -90,9 +90,10 @@ async fn data_source_revert() -> anyhow::Result<()> {
 
     let stop_block = test_ptr(2);
     base_ctx.start_and_sync_to(stop_block).await;
-    base_ctx
+    let _ = base_ctx
         .provider
         .stop_subgraph(base_ctx.deployment.clone())
+        .await
         .await;
 
     // Test loading data sources from DB.
@@ -968,6 +969,63 @@ async fn block_handlers() {
             ]
         })
     );
+}
+
+/// Stopping a deployment writes every block its runner has processed, even
+/// while its writer is behind
+#[graph::test]
+async fn stop_writes_processed_blocks() {
+    use graph_store_postgres::layout_for_tests::writable::allow_steps;
+
+    let RunnerTestRecipe { stores, test_info } =
+        RunnerTestRecipe::new("stop_writes_processed_blocks", "block-handlers").await;
+    let block_0 = genesis();
+    let blocks = generate_empty_blocks_for_range(block_0.ptr(), 1, 20, 0);
+    let chain = chain(
+        &test_info.test_name,
+        std::iter::once(block_0).chain(blocks).collect(),
+        &stores,
+        None,
+    )
+    .await;
+    let ctx = fixture::setup(&test_info, &stores, &chain, None, None).await;
+
+    // Hold the writer so that the runner's writes pile up in its queue
+    let writable = ctx
+        .store
+        .cheap_clone()
+        .writable(ctx.logger.clone(), ctx.deployment.id, Arc::new(Vec::new()))
+        .await
+        .unwrap();
+    allow_steps(&ctx.deployment, 0).await;
+    ctx.provider
+        .cheap_clone()
+        .start_subgraph(ctx.deployment.cheap_clone(), None)
+        .await;
+    while writable.block_ptr().is_none_or(|ptr| ptr.number < 5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let stopped = graph::spawn(
+        ctx.provider
+            .stop_subgraph(ctx.deployment.cheap_clone())
+            .await,
+    );
+    allow_steps(&ctx.deployment, 100).await;
+    tokio::time::timeout(Duration::from_secs(30), stopped)
+        .await
+        .expect("the subgraph stops")
+        .unwrap()
+        .unwrap();
+
+    let written = ctx
+        .store
+        .cheap_clone()
+        .writable(ctx.logger.clone(), ctx.deployment.id, Arc::new(Vec::new()))
+        .await
+        .unwrap()
+        .block_ptr();
+    assert_eq!(written, writable.block_ptr());
 }
 
 #[graph::test]

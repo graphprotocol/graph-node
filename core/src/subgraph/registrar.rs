@@ -161,7 +161,7 @@ where
                     } else {
                         // Ensure it is removed from this node
                         debug!(logger, "Deployment assignee is not this node"; "assigned_to" => assigned, "action" => "remove");
-                        self.provider.stop_subgraph(deployment).await
+                        graph::spawn(self.provider.stop_subgraph(deployment).await);
                     }
                 } else {
                     // Was added/updated, but is now gone.
@@ -169,7 +169,7 @@ where
                 }
             }
             AssignmentOperation::Removed => {
-                self.provider.stop_subgraph(deployment).await;
+                graph::spawn(self.provider.stop_subgraph(deployment).await);
             }
         }
     }

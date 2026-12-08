@@ -5,6 +5,7 @@ use graph::cheap_clone::CheapClone;
 use graph::components::server::server::{ServerHandle, start};
 use graph::log::factory::{ComponentLoggerConfig, ElasticComponentLoggerConfig};
 use graph::slog::info;
+use graph::tokio_util::sync::CancellationToken;
 
 use crate::service::GraphQLService;
 use graph::prelude::{GraphQlRunner, Logger, LoggerFactory};
@@ -32,7 +33,11 @@ impl<Q: GraphQlRunner> GraphQLServer<Q> {
         }
     }
 
-    pub async fn start(&self, port: u16) -> Result<ServerHandle, anyhow::Error> {
+    pub async fn start(
+        &self,
+        port: u16,
+        shutdown: CancellationToken,
+    ) -> Result<ServerHandle, anyhow::Error> {
         let logger = self.logger.clone();
 
         info!(
@@ -44,7 +49,7 @@ impl<Q: GraphQlRunner> GraphQLServer<Q> {
 
         let service = Arc::new(GraphQLService::new(logger.clone(), graphql_runner));
 
-        start(logger, port, move |req| {
+        start(logger, port, shutdown, move |req| {
             let service = service.cheap_clone();
             async move { Ok::<_, _>(service.cheap_clone().call(req).await) }
         })

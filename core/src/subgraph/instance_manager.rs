@@ -6,7 +6,7 @@ use crate::subgraph::Decoder;
 use crate::subgraph::context::{IndexingContext, SubgraphKeepAlive};
 use crate::subgraph::inputs::IndexingInputs;
 use crate::subgraph::loader::load_dynamic_data_sources;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::subgraph::runner::SubgraphRunner;
 use async_trait::async_trait;
@@ -14,13 +14,17 @@ use graph::blockchain::block_stream::{BlockStreamMetrics, TriggersAdapterWrapper
 use graph::blockchain::{Blockchain, BlockchainKind, DataSource, NodeCapabilities};
 use graph::components::metrics::gas::GasMetrics;
 use graph::components::metrics::subgraph::DeploymentStatusMetric;
-use graph::components::store::SourceableStore;
+use graph::components::store::{DeploymentId, SourceableStore};
 use graph::components::subgraph::ProofOfIndexingVersion;
+use graph::components::subgraph::SubgraphStopped;
 use graph::data::subgraph::{SPEC_VERSION_0_0_6, UnresolvedSubgraphManifest};
 use graph::data::value::Word;
 use graph::data_source::causality_region::CausalityRegionSeq;
 use graph::env::EnvVars;
+use graph::futures03::FutureExt as _;
+use graph::parking_lot::Mutex;
 use graph::prelude::{SubgraphInstanceManager as SubgraphInstanceManagerTrait, *};
+use graph::tokio_util::sync::CancellationToken;
 use graph::{blockchain::BlockchainMap, components::store::DeploymentLocator};
 use graph_runtime_wasm::RuntimeHostBuilder;
 use graph_runtime_wasm::module::ToAscPtr;
@@ -37,6 +41,8 @@ pub struct SubgraphInstanceManager<S: SubgraphStore> {
     chains: Arc<BlockchainMap>,
     metrics_registry: Arc<MetricsRegistry>,
     instances: SubgraphKeepAlive,
+    /// Cancelled when the runner thread of a deployment exits
+    runner_exits: Arc<Mutex<HashMap<DeploymentId, CancellationToken>>>,
     link_resolver: Arc<dyn LinkResolver>,
     ipfs_service: IpfsService,
     arweave_service: ArweaveService,
@@ -143,19 +149,30 @@ impl<S: SubgraphStore> SubgraphInstanceManagerTrait for SubgraphInstanceManager<
         });
     }
 
-    async fn stop_subgraph(&self, loc: DeploymentLocator) {
+    async fn stop_subgraph(&self, loc: DeploymentLocator) -> SubgraphStopped {
         let logger = self.logger_factory.subgraph_logger(&loc);
 
-        match self.subgraph_store.stop_subgraph(&loc).await {
-            Ok(()) => debug!(logger, "Stopped subgraph writer"),
-            Err(err) => {
-                error!(logger, "Error stopping subgraph writer"; "error" => format!("{:#}", err))
-            }
-        }
-
+        // Cancel the runner and stop the writer only once the runner has
+        // exited: the runner flushes its writes on the way out, while a
+        // write queued after the stop request would be lost
         self.instances.remove(&loc.id);
+        let runner_exited = self.runner_exits.lock().remove(&loc.id);
+        let store = self.subgraph_store.cheap_clone();
 
-        info!(logger, "Stopped subgraph");
+        async move {
+            if let Some(runner_exited) = runner_exited {
+                runner_exited.cancelled().await;
+            }
+            let res = store.stop_subgraph(&loc).await;
+            match &res {
+                Ok(()) => info!(logger, "Stopped subgraph"),
+                Err(err) => {
+                    error!(logger, "Error stopping subgraph writer"; "error" => format!("{:#}", err))
+                }
+            }
+            res
+        }
+        .boxed()
     }
 }
 
@@ -181,6 +198,7 @@ impl<S: SubgraphStore> SubgraphInstanceManager<S> {
             chains,
             metrics_registry: metrics_registry.cheap_clone(),
             instances: SubgraphKeepAlive::new(sg_metrics),
+            runner_exits: Default::default(),
             link_resolver,
             ipfs_service,
             static_filters,
@@ -578,7 +596,12 @@ impl<S: SubgraphStore> SubgraphInstanceManager<S> {
         // scheduling. It is also logical in terms of performance to run this with `unconstrained`,
         // it has a dedicated OS thread so the OS will handle the preemption. See
         // https://github.com/tokio-rs/tokio/issues/3493.
+        let exited = CancellationToken::new();
+        self.runner_exits
+            .lock()
+            .insert(deployment.id, exited.clone());
         graph::spawn_thread(deployment.to_string(), move || {
+            let _exited = exited.drop_guard();
             match graph::block_on(task::unconstrained(runner.run())) {
                 Ok(()) => {
                     subgraph_metrics.deployment_status.stopped();
