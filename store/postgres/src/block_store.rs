@@ -391,6 +391,19 @@ impl BlockStore {
         Ok(chain)
     }
 
+    /// The names in the `ethereum_networks` table of `shard`, i.e., of the
+    /// block caches that `shard` holds
+    pub async fn network_names(&self, shard: &Shard) -> Result<Vec<String>, StoreError> {
+        use crate::chain_store::public::ethereum_networks as n;
+
+        let pool = self
+            .pools
+            .get(shard)
+            .ok_or_else(|| internal_error!("there is no pool for shard {}", shard))?;
+        let mut conn = pool.get_permitted().await?;
+        Ok(n::table.select(n::name).load(&mut conn).await?)
+    }
+
     pub async fn add_chain_store(
         &self,
         chain: &primary::Chain,
