@@ -65,6 +65,7 @@ pub use slog;
 pub use sqlparser;
 pub use stable_hash;
 pub use stable_hash_legacy;
+pub use tokio_util;
 pub use url;
 
 /// A prelude that makes all system component traits and data types available.

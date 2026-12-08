@@ -416,9 +416,11 @@ pub async fn run_single_test(
     };
 
     // Stop the subgraph regardless of result.
-    ctx.provider
+    let _ = ctx
+        .provider
         .clone()
         .stop_subgraph(ctx.deployment.clone())
+        .await
         .await;
 
     // For persistent DBs: clean up on pass, preserve on failure for inspection.
