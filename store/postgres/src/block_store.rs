@@ -40,7 +40,10 @@ const SUPPORTED_DB_VERSION: i64 = 3;
 pub mod primary {
     use std::convert::TryFrom;
 
-    use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, delete, insert_into, update};
+    use diesel::{
+        ExpressionMethods, OptionalExtension, QueryDsl, delete, insert_into, sql_query,
+        sql_types::Text,
+    };
     use diesel_async::RunQueryDsl;
     use graph::{
         blockchain::{BlockHash, ChainIdentifier},
@@ -162,16 +165,40 @@ pub mod primary {
         Ok(())
     }
 
-    // update chain name where chain name is 'name'
-    pub async fn update_chain_name(
+    /// Switch the block caches of the chains `name` and `backup`. With
+    /// `new`, `backup` is first added with the block cache `new`, so that
+    /// `name` gets `new` and `backup` the current block cache of `name`
+    pub async fn switch_chain_storage(
         conn: &mut AsyncPgConnection,
         name: &str,
-        new_name: &str,
+        backup: &str,
+        new: Option<&Chain>,
     ) -> Result<(), StoreError> {
-        update(chains::table.filter(chains::name.eq(name)))
-            .set(chains::name.eq(new_name))
+        if let Some(new) = new {
+            sql_query(
+                "insert into chains(name, net_version, genesis_block_hash, shard, namespace) \
+                 select $2, net_version, genesis_block_hash, $3, $4 from chains where name = $1",
+            )
+            .bind::<Text, _>(name)
+            .bind::<Text, _>(backup)
+            .bind::<Text, _>(new.shard.as_str())
+            .bind::<Text, _>(new.storage.to_string())
             .execute(conn)
             .await?;
+        }
+        let rows = sql_query(
+            "update chains c set shard = o.shard, namespace = o.namespace \
+               from chains o where (c.name, o.name) in (($1, $2), ($2, $1))",
+        )
+        .bind::<Text, _>(name)
+        .bind::<Text, _>(backup)
+        .execute(conn)
+        .await?;
+        if rows != 2 {
+            return Err(internal_error!(
+                "switching the block caches of `{name}` and `{backup}` changed {rows} rows"
+            ));
+        }
         Ok(())
     }
 }
@@ -338,17 +365,16 @@ impl BlockStore {
         #[derive(QueryableByName, Debug)]
         struct ChainIdSeq {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
-            last_value: i64,
+            next_val: i64,
         }
 
-        // Fetch the current last_value from the sequence
-        let result = sql_query("SELECT last_value FROM chains_id_seq")
+        // Reserve an id, and with it a namespace, even if the chain is
+        // never added
+        let result = sql_query("SELECT nextval('chains_id_seq') AS next_val")
             .get_result::<ChainIdSeq>(conn)
             .await?;
 
-        let last_val = result.last_value;
-
-        let next_val = last_val + 1;
+        let next_val = result.next_val;
         let namespace = format!("chain{}", next_val);
         let storage =
             Storage::new(namespace.to_string()).map_err(|e| StoreError::Unknown(anyhow!(e)))?;
@@ -363,6 +389,19 @@ impl BlockStore {
         };
 
         Ok(chain)
+    }
+
+    /// The names in the `ethereum_networks` table of `shard`, i.e., of the
+    /// block caches that `shard` holds
+    pub async fn network_names(&self, shard: &Shard) -> Result<Vec<String>, StoreError> {
+        use crate::chain_store::public::ethereum_networks as n;
+
+        let pool = self
+            .pools
+            .get(shard)
+            .ok_or_else(|| internal_error!("there is no pool for shard {}", shard))?;
+        let mut conn = pool.get_permitted().await?;
+        Ok(n::table.select(n::name).load(&mut conn).await?)
     }
 
     pub async fn add_chain_store(

@@ -565,11 +565,19 @@ pub enum ChainCommand {
         chain_name: String,
     },
 
-    /// Change the block cache shard for a chain
+    /// Change the block cache shard for one or more chains, keeping their
+    /// current block caches as `<chain>-old`
     ChangeShard {
-        /// Chain name (must be an existing chain, see 'chain list')
-        #[clap(value_parser = clap::builder::NonEmptyStringValueParser::new())]
-        chain_name: String,
+        /// Skip the confirmation prompt
+        #[clap(long, short)]
+        force: bool,
+        /// Chain names (must be existing chains, see 'chain list')
+        #[clap(
+            value_name = "CHAIN",
+            required = true,
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        chain_names: Vec<String>,
         /// Shard name
         #[clap(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         shard: String,
@@ -1466,13 +1474,18 @@ async fn main() -> anyhow::Result<()> {
                     let (block_store, primary) = ctx.block_store_and_primary_pool().await;
                     commands::chain::remove(primary, block_store, name).await
                 }
-                ChangeShard { chain_name, shard } => {
+                ChangeShard {
+                    force,
+                    chain_names,
+                    shard,
+                } => {
                     let (block_store, primary) = ctx.block_store_and_primary_pool().await;
                     commands::chain::change_block_cache_shard(
                         primary,
                         block_store,
-                        chain_name,
+                        chain_names,
                         shard,
+                        force,
                     )
                     .await
                 }
