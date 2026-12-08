@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::catalog;
+use crate::conn_config::ConnConfig;
 use crate::pool::manager::{ConnectionManager, WaitMeter};
 use crate::primary::{self, Mirror, Namespace};
 use crate::{PRIMARY_SHARD, Shard};
@@ -621,10 +622,14 @@ impl PoolInner {
 
         let state_tracker = StateTracker::new(logger_pool.cheap_clone());
 
+        let config: ConnConfig = postgres_url.parse().unwrap_or_else(|e| {
+            panic!("invalid Postgres connection string for shard {shard}: {e:#}")
+        });
+
         // Connect to Postgres
         let conn_manager = ConnectionManager::new(
             logger_pool.clone(),
-            postgres_url.clone(),
+            config,
             state_tracker.clone(),
             &registry,
             const_labels.clone(),

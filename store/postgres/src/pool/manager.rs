@@ -6,8 +6,8 @@
 use deadpool::managed::{Hook, RecycleError, RecycleResult};
 use diesel::IntoSql;
 
+use diesel_async::RunQueryDsl;
 use diesel_async::pooled_connection::{PoolError as DieselPoolError, PoolableConnection};
-use diesel_async::{AsyncConnection, RunQueryDsl};
 use graph::env::ENV_VARS;
 use graph::prelude::AtomicMovingStats;
 use graph::prelude::Counter;
@@ -25,6 +25,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::conn_config::ConnConfig;
 use crate::pool::AsyncPool;
 
 /// Our own connection manager. It is pretty much the same as
@@ -33,7 +34,7 @@ use crate::pool::AsyncPool;
 #[derive(Clone)]
 pub struct ConnectionManager {
     logger: Logger,
-    connection_url: String,
+    config: ConnConfig,
     state_tracker: StateTracker,
     error_counter: Counter,
     /// Connections idle for less than this threshold skip the SELECT 67 health check
@@ -43,7 +44,7 @@ pub struct ConnectionManager {
 impl ConnectionManager {
     pub(super) fn new(
         logger: Logger,
-        connection_url: String,
+        config: ConnConfig,
         state_tracker: StateTracker,
         registry: &MetricsRegistry,
         const_labels: HashMap<String, String>,
@@ -59,7 +60,7 @@ impl ConnectionManager {
 
         Self {
             logger,
-            connection_url,
+            config,
             state_tracker,
             error_counter,
             validation_idle_threshold,
@@ -100,7 +101,8 @@ impl deadpool::managed::Manager for ConnectionManager {
     type Error = DieselPoolError;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
-        let res = diesel_async::AsyncPgConnection::establish(&self.connection_url).await;
+        // Not `AsyncPgConnection::establish`, which never uses TLS
+        let res = self.config.connect().await;
         if let Err(ref e) = res {
             self.handle_error(e);
         }

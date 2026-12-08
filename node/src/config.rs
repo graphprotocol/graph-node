@@ -14,12 +14,12 @@ use graph::{
             Deserialize, Deserializer,
             de::{self, SeqAccess, Visitor, value},
         },
-        serde_json, serde_regex, toml,
+        serde_json, serde_regex, toml, warn,
     },
 };
 use graph_chain_ethereum as ethereum;
 use graph_chain_ethereum::{Compression, NodeCapabilities};
-use graph_store_postgres::{DeploymentPlacer, PRIMARY_SHARD, Shard as ShardName};
+use graph_store_postgres::{ConnConfig, DeploymentPlacer, PRIMARY_SHARD, Shard as ShardName};
 
 use graph::http::{HeaderMap, Uri};
 use serde::Serialize;
@@ -176,6 +176,18 @@ impl Config {
     /// Load a configuration file if `opt.config` is set. If not, generate
     /// a config from the command line arguments in `opt`
     pub fn load(logger: &Logger, opt: &Opt) -> Result<Config> {
+        let ignored = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| name.starts_with("PGSSL"))
+            .join(", ");
+        if !ignored.is_empty() {
+            warn!(
+                logger,
+                "Ignoring {}: the TLS settings for Postgres come only from the connection strings",
+                ignored
+            );
+        }
+
         if let Some(config) = &opt.config {
             Self::from_file(logger, config, opt)
         } else {
@@ -343,6 +355,9 @@ impl Shard {
         ShardName::new(name.to_string()).map_err(|e| anyhow!(e))?;
 
         self.expand_connection(node)?;
+        self.connection
+            .parse::<ConnConfig>()
+            .with_context(|| format!("invalid connection string for shard `{name}`"))?;
 
         if matches!(self.pool_size, PoolSize::None) {
             return Err(anyhow!("missing pool size definition for shard `{}`", name));
@@ -353,6 +368,10 @@ impl Shard {
         for (name, replica) in self.replicas.iter_mut() {
             validate_name(name).context("illegal replica name")?;
             replica.validate(name == PRIMARY_SHARD.as_str(), &self.pool_size)?;
+            replica
+                .connection
+                .parse::<ConnConfig>()
+                .with_context(|| format!("invalid connection string for replica `{name}`"))?;
         }
 
         let no_weight =
@@ -2245,6 +2264,33 @@ fdw_pool_size = [
         assert_eq!(shard.fdw_pool_size.size_for(&index, "ashard").unwrap(), 10);
         assert_eq!(shard.fdw_pool_size.size_for(&query, "ashard").unwrap(), 5);
         assert_eq!(shard.fdw_pool_size.size_for(&other, "ashard").unwrap(), 5);
+    }
+
+    #[test]
+    fn invalid_connection_strings_are_rejected() {
+        let node = NodeId::new("index_node_1").unwrap();
+        let shard = |connection: &str| {
+            toml::from_str::<Shard>(&format!(
+                "connection = \"{connection}\"\npool_size = 10\n[replicas.repl1]\nconnection = \"postgresql://u:p@h/db?sslmode=verify-ca\""
+            ))
+            .unwrap()
+        };
+
+        let err = shard("postgresql://u:p@h/db?sslmode=verify_full")
+            .validate("primary", &node)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid connection string for shard `primary`"),
+            "{err:#}"
+        );
+
+        let err = shard("postgresql://u:p@h/db")
+            .validate("primary", &node)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid connection string for replica `repl1`"),
+            "{err:#}"
+        );
     }
 
     #[test]
