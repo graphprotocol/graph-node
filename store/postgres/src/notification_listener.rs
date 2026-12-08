@@ -116,12 +116,15 @@ impl NotificationListener {
         /// we listen before other work that depends on receiving all
         /// notifications progresses, and when the database is down, that we
         /// do not unduly block everything.
+        ///
+        /// Return `None` if `terminate` is set while retrying.
         fn connect_and_listen(
             logger: &Logger,
             postgres_url: &str,
             channel_name: &str,
-            barrier: Option<&Barrier>,
-        ) -> Client {
+            mut barrier: Option<&Barrier>,
+            terminate: &AtomicBool,
+        ) -> Option<Client> {
             let mut backoff =
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(30));
             loop {
@@ -134,16 +137,22 @@ impl NotificationListener {
                     conn.execute(format!("LISTEN {}", channel_name).as_str(), &[])?;
                     Ok(conn)
                 });
-                barrier.map(|barrier| barrier.wait());
+                // `start` waits on the barrier only once
+                if let Some(barrier) = barrier.take() {
+                    barrier.wait();
+                }
                 match res {
                     Err(e) => {
                         error!(logger, "Failed to connect notification listener: {}", e;
                                        "attempt" => backoff.attempt,
                                        "retry_delay_s" => backoff.delay().as_secs());
                         backoff.sleep();
+                        if terminate.load(Ordering::SeqCst) {
+                            return None;
+                        }
                     }
                     Ok(conn) => {
-                        return conn;
+                        return Some(conn);
                     }
                 }
             }
@@ -174,24 +183,31 @@ impl NotificationListener {
             // We exit the process on panic so unwind safety is irrelevant.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let mut connected = true;
-                let mut conn = connect_and_listen(
+                let Some(mut conn) = connect_and_listen(
                     &logger,
                     postgres_url.as_str(),
                     &channel_name.0,
                     Some(barrier.as_ref()),
-                );
+                    &terminate,
+                ) else {
+                    return;
+                };
 
                 let mut max_queue_size_seen = 0;
 
                 // Read notifications until the thread is to be terminated
                 while !terminate.load(Ordering::SeqCst) {
                     if !connected {
-                        conn = connect_and_listen(
+                        let Some(new_conn) = connect_and_listen(
                             &logger,
                             postgres_url.as_str(),
                             &channel_name.0,
                             None,
-                        );
+                            &terminate,
+                        ) else {
+                            break;
+                        };
+                        conn = new_conn;
                         debug!(logger, "Reconnected notification listener");
                         connected = true;
                     }
