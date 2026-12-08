@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use diesel_async::AsyncConnection;
@@ -20,6 +21,7 @@ use graph::{
 use graph_chain_ethereum::EthereumAdapter;
 use graph_chain_ethereum::EthereumAdapterTrait as _;
 use graph_chain_ethereum::chain::BlockFinality;
+use graph_store_postgres::AsyncPgConnection;
 use graph_store_postgres::BlockStore;
 use graph_store_postgres::ChainStore;
 use graph_store_postgres::PoolCoordinator;
@@ -233,111 +235,198 @@ pub async fn update_chain_genesis(
     Ok(())
 }
 
+/// How `change_block_cache_shard` switches one chain
+struct ShardChange {
+    name: String,
+    /// The shard that holds the current block cache
+    shard: Shard,
+    /// The current block cache, which is kept as `<name>-old`
+    current: Arc<ChainStore>,
+    ident: ChainIdentifier,
+    /// An existing `<name>-old` in the target shard that becomes the block
+    /// cache of `<name>`. Without one, a new block cache is created
+    reuse: Option<Arc<ChainStore>>,
+}
+
+/// Check that the chain `name` can be switched to `target`, whose
+/// `ethereum_networks` table has the entries `target_names`
+async fn plan_shard_change(
+    conn: &mut AsyncPgConnection,
+    store: &BlockStore,
+    target_names: &[String],
+    name: &str,
+    target: &Shard,
+) -> Result<ShardChange, Error> {
+    let chain = find_chain(conn, name)
+        .await?
+        .ok_or_else(|| anyhow!("unknown chain"))?;
+    if &chain.shard == target {
+        bail!("already in shard `{target}`");
+    }
+    let current = store
+        .chain_store(name)
+        .await
+        .ok_or_else(|| anyhow!("shard `{}` is not configured", chain.shard))?;
+    let ident = current.chain_identifier().await?;
+
+    // A failed earlier run can leave an entry behind
+    if target_names.iter().any(|n| n == name) {
+        bail!("shard `{target}` already has an entry `{name}` in `ethereum_networks`");
+    }
+
+    let backup = format!("{name}-old");
+
+    let reuse = match find_chain(conn, &backup).await? {
+        None => None,
+        Some(old) if &old.shard != target => bail!(
+            "`{backup}` already exists in shard `{}`. Remove it with `graphman chain remove {backup}`",
+            old.shard
+        ),
+        Some(_) => {
+            if !target_names.contains(&backup) {
+                bail!("shard `{target}` has no entry `{backup}` in `ethereum_networks`");
+            }
+            let old = store
+                .chain_store(&backup)
+                .await
+                .ok_or_else(|| anyhow!("no block cache for `{backup}`"))?;
+            let old_ident = old.chain_identifier().await?;
+            if old_ident != ident {
+                bail!(
+                    "`{backup}` has a different chain identifier ({old_ident}) than `{name}` ({ident}). Remove it with `graphman chain remove {backup}`"
+                );
+            }
+            Some(old)
+        }
+    };
+
+    Ok(ShardChange {
+        name: name.to_string(),
+        shard: chain.shard,
+        current,
+        ident,
+        reuse,
+    })
+}
+
+/// Move the block cache of `chain_names` to `shard`. All chains are checked
+/// before any of them is changed, and they are switched in the primary in
+/// one transaction
 pub async fn change_block_cache_shard(
     primary_store: ConnectionPool,
     store: BlockStore,
-    chain_name: String,
+    chain_names: Vec<String>,
     shard: String,
+    force: bool,
 ) -> Result<(), Error> {
-    println!("Changing block cache shard for {} to {}", chain_name, shard);
-
+    let target = Shard::new(shard)?;
+    let target_names = store.network_names(&target).await?;
     let mut conn = primary_store.get().await?;
 
-    let chain = find_chain(&mut conn, &chain_name)
-        .await?
-        .ok_or_else(|| anyhow!("unknown chain: {}", chain_name))?;
-    let old_shard = chain.shard;
-    let canonical_backup_name = format!("{chain_name}-old");
-
-    let existing_backup = find_chain(&mut conn, &canonical_backup_name).await?;
-
-    println!("Current shard: {}", old_shard);
-
-    let chain_store = store
-        .chain_store(&chain_name)
-        .await
-        .ok_or_else(|| anyhow!("unknown chain: {}", &chain_name))?;
-    let ident = chain_store.chain_identifier().await?;
-    let target_shard = Shard::new(shard)?;
-
-    let reuse_existing_backup = match existing_backup.as_ref() {
-        None => false,
-        Some(backup) if backup.shard != target_shard => {
-            bail!(
-                "`{}` already exists on shard `{}`. Remove it with `graphman chain remove {}` before changing `{}` to shard `{}`",
-                canonical_backup_name,
-                backup.shard,
-                canonical_backup_name,
-                chain_name,
-                target_shard,
-            );
+    let mut problems = Vec::new();
+    let mut changes = Vec::new();
+    let mut seen = HashSet::new();
+    for name in &chain_names {
+        if !seen.insert(name) {
+            problems.push(format!("{name}: listed more than once"));
+            continue;
         }
-        Some(backup) => {
-            let backup_ident = backup.network_identifier()?;
-            if backup_ident != ident {
-                bail!(
-                    "`{}` has a different chain identifier ({}) than `{}` ({}). Remove it with `graphman chain remove {}` before changing `{}` to shard `{}`",
-                    canonical_backup_name,
-                    backup_ident,
-                    chain_name,
-                    ident,
-                    canonical_backup_name,
-                    chain_name,
-                    target_shard,
-                );
-            }
-            let prompt = format!(
-                "`{}` already exists on shard `{}` and will be reused as the active `{}` chain.\nProceed?",
-                canonical_backup_name, target_shard, chain_name
-            );
-            if !prompt_for_confirmation(&prompt)? {
-                println!(
-                    "Aborting. Remove `{}` with `graphman chain remove {}` if you want to create a fresh cache on shard `{}`.",
-                    canonical_backup_name, canonical_backup_name, target_shard
-                );
-                return Ok(());
-            }
-            true
+        match plan_shard_change(&mut conn, &store, &target_names, name, &target).await {
+            Ok(change) => changes.push(change),
+            Err(e) => problems.push(format!("{name}: {e:#}")),
         }
-    };
-
-    let existing_backup_store = if reuse_existing_backup {
-        store.chain_store(&canonical_backup_name).await
-    } else {
-        None
-    };
-
-    let new_chain = if reuse_existing_backup {
-        None
-    } else {
-        let chain =
-            BlockStore::allocate_chain(&mut conn, &chain_name, &target_shard, &ident).await?;
-        store.add_chain_store(&chain, true).await?;
-        Some(chain)
-    };
-
-    conn.transaction::<(), StoreError, _>(async |conn| {
-        switch_chain_storage(
-            conn,
-            &chain_name,
-            &canonical_backup_name,
-            new_chain.as_ref(),
-        )
-        .await
-    })
-    .await?;
-
-    chain_store.update_name(&canonical_backup_name).await?;
-
-    if reuse_existing_backup && let Some(backup_store) = existing_backup_store.as_ref() {
-        backup_store.update_name(&chain_name).await?;
+    }
+    if !problems.is_empty() {
+        bail!("no chain was changed:\n  {}", problems.join("\n  "));
     }
 
     println!(
-        "Changed block cache shard for {} from {} to {}",
-        chain_name, old_shard, target_shard
+        "Changing block cache shard to {target}; the current block cache of each chain is kept as `<chain>-old`"
     );
+    for change in &changes {
+        let next = match change.reuse {
+            Some(_) => format!("reusing `{}-old`", change.name),
+            None => "new block cache".to_string(),
+        };
+        println!("  {}: from {}, {next}", change.name, change.shard);
+    }
+    if !force && !prompt_for_confirmation("Proceed?")? {
+        println!("Aborting");
+        return Ok(());
+    }
 
+    // New block caches are created first and stay unused if the switch fails
+    let mut created = Vec::new();
+    let switched: Result<(), Error> = async {
+        for change in changes.iter().filter(|change| change.reuse.is_none()) {
+            let chain =
+                BlockStore::allocate_chain(&mut conn, &change.name, &target, &change.ident).await?;
+            store.add_chain_store(&chain, true).await?;
+            created.push(chain);
+        }
+        conn.transaction::<(), StoreError, _>(async |conn| {
+            for change in changes.iter().filter(|change| change.reuse.is_some()) {
+                let backup = format!("{}-old", change.name);
+                switch_chain_storage(conn, &change.name, &backup, None).await?;
+            }
+            for chain in &created {
+                let backup = format!("{}-old", chain.name);
+                switch_chain_storage(conn, &chain.name, &backup, Some(chain)).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = switched {
+        if created.is_empty() {
+            return Err(e);
+        }
+        let created: Vec<_> = created
+            .iter()
+            .map(|chain| format!("{} for `{}`", chain.storage, chain.name))
+            .collect();
+        bail!(
+            "{e:#}\nNo chain was switched. These new block caches in shard `{target}` are unused:\n  {}\n\
+             Drop each with `drop schema <namespace> cascade; delete from ethereum_networks where namespace = '<namespace>'` in that shard",
+            created.join("\n  ")
+        );
+    }
+
+    // Each shard names its block caches in `ethereum_networks`; follow the
+    // switch there
+    let mut failed = Vec::new();
+    for change in &changes {
+        let backup = format!("{}-old", change.name);
+        let mut renames = vec![(&change.current, &change.shard, &backup)];
+        renames.extend(
+            change
+                .reuse
+                .as_ref()
+                .map(|old| (old, &target, &change.name)),
+        );
+        for (chain_store, shard, to) in renames {
+            if let Err(e) = chain_store.update_name(to).await {
+                failed.push(format!(
+                    "shard `{shard}`: `{}` to `{to}`: {e:#}",
+                    chain_store.chain
+                ));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "all chains were switched in the primary, but renaming these entries in `ethereum_networks` failed:\n  {}\n\
+             Finish each with `update ethereum_networks set name = '<to>' where name = '<from>'` in its shard",
+            failed.join("\n  ")
+        );
+    }
+
+    println!(
+        "Changed block cache shard of {} chain(s) to {target}",
+        changes.len()
+    );
     Ok(())
 }
 

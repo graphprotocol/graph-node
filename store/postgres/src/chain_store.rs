@@ -107,7 +107,7 @@ impl CacheBlock {
 }
 
 /// Tables in the 'public' database schema that store chain-specific data
-mod public {
+pub(crate) mod public {
     table! {
         ethereum_networks (name) {
             name -> Varchar,
@@ -2443,14 +2443,14 @@ impl ChainStore {
     pub async fn update_name(&self, name: &str) -> Result<(), Error> {
         use public::ethereum_networks as n;
         let mut conn = self.pool.get_permitted().await?;
-        conn.transaction(async |conn| {
-            update(n::table.filter(n::name.eq(&self.chain)))
-                .set(n::name.eq(name))
-                .execute(conn)
-                .await?;
-            Ok(())
-        })
-        .await
+        let rows = update(n::table.filter(n::name.eq(&self.chain)))
+            .set(n::name.eq(name))
+            .execute(&mut conn)
+            .await?;
+        if rows != 1 {
+            return Err(anyhow!("no entry `{}` in `ethereum_networks`", self.chain));
+        }
+        Ok(())
     }
 
     pub(crate) async fn drop_chain(&self) -> Result<(), Error> {

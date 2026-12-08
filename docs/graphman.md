@@ -8,6 +8,7 @@
 - [Drop](#drop)
 - [Chain Check Blocks](#check-blocks)
 - [Chain Call Cache Remove](#chain-call-cache-remove)
+- [Chain Change Shard](#chain-change-shard)
 
 <a id="info"></a>
 # ⌘ Info
@@ -439,3 +440,51 @@ Remove stale contracts from the call cache that have not been accessed in the la
 Remove stale contracts from the call cache that have not been accessed in the last 7 days, limiting the removal to a maximum of 100 contracts:
     graphman --config config.toml chain call-cache ethereum remove --ttl-days 7 --ttl-max-contracts 100
 
+<a id="chain-change-shard"></a>
+# ⌘ Chain Change Shard
+
+### SYNOPSIS
+
+    Change the block cache shard for one or more chains, keeping their current block caches as `<chain>-old`
+
+    Usage: graphman --config <CONFIG> chain change-shard [OPTIONS] <CHAIN>... <SHARD>
+
+    Arguments:
+      <CHAIN>...  Chain names (must be existing chains, see 'chain list')
+      <SHARD>     Shard name
+
+    Options:
+      -f, --force  Skip the confirmation prompt
+
+### DESCRIPTION
+
+Moves the block cache of each chain to `<SHARD>` and keeps the current one as `<chain>-old`. If
+`<chain>-old` already exists in `<SHARD>` with the same chain identifier, it becomes the block cache of
+`<chain>`, which switches a chain back or to a block cache prepared in advance; otherwise, a new, empty block
+cache is created.
+
+All chains are checked first; if any can't be switched, the command lists every problem and changes nothing.
+After confirmation, it creates the new block caches, switches all chains in one transaction in the primary,
+and then renames the chains' entries in the shards' `ethereum_networks` tables.
+
+- Run `graphman database migrate` first if `<SHARD>` is new.
+- Running `graph-node` processes keep writing to the previous block caches, now `<chain>-old`, and never to
+  the new ones; their chain head updates fail, so synced deployments stall until the processes restart.
+  Restart them right after the switch, and don't remove `<chain>-old` until all of them have restarted.
+- If creating a block cache or the switch fails, no chain is switched and the error lists the new block
+  caches that are unused. Drop each in `<SHARD>` with
+  `drop schema <namespace> cascade; delete from ethereum_networks where namespace = '<namespace>'` before
+  running the command again.
+- If renaming an entry in `ethereum_networks` fails after the switch, running the command again doesn't
+  help; finish each listed rename in its shard with
+  `update ethereum_networks set name = '<to>' where name = '<from>'`.
+
+### EXAMPLES
+
+Move the block cache of one chain:
+
+    graphman --config config.toml chain change-shard mainnet blocks
+
+Move the block caches of several chains without a confirmation prompt:
+
+    graphman --config config.toml chain change-shard -f mainnet sepolia gnosis blocks
