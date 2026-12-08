@@ -37,7 +37,7 @@ pub async fn start() {
             let server = GraphmanServer::new(config).expect("graphman config is valid");
 
             server
-                .start(PORT)
+                .start(PORT, Default::default())
                 .await
                 .expect("graphman server starts successfully");
         })

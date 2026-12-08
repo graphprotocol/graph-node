@@ -5,6 +5,7 @@ use graph::{
         store::Store,
     },
     prelude::*,
+    tokio_util::sync::CancellationToken,
 };
 
 use crate::service::IndexNodeService;
@@ -45,7 +46,11 @@ where
         }
     }
 
-    pub async fn start(&self, port: u16) -> Result<ServerHandle, anyhow::Error> {
+    pub async fn start(
+        &self,
+        port: u16,
+        shutdown: CancellationToken,
+    ) -> Result<ServerHandle, anyhow::Error> {
         let logger = self.logger.clone();
 
         info!(
@@ -64,7 +69,7 @@ where
             self.link_resolver.clone(),
         ));
 
-        start(logger_for_service.clone(), port, move |req| {
+        start(logger_for_service.clone(), port, shutdown, move |req| {
             let service = service.clone();
             async move { Ok::<_, _>(service.call(req).await) }
         })

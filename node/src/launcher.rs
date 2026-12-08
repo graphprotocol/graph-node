@@ -15,6 +15,7 @@ use graph::env::EnvVars;
 use graph::futures03::future::TryFutureExt;
 use graph::prelude::*;
 use graph::prometheus::Registry;
+use graph::tokio_util::sync::CancellationToken;
 use graph::url::Url;
 use graph_core::polling_monitor::{ArweaveService, IpfsService, arweave_service};
 use graph_graphql::prelude::GraphQlRunner;
@@ -581,6 +582,7 @@ pub async fn run(
             subgraph_registrar.clone(),
             node_id.clone(),
             logger.clone(),
+            CancellationToken::new(),
         )
         .await
         .expect("failed to start JSON-RPC admin server");
@@ -594,14 +596,22 @@ pub async fn run(
         }
 
         // Serve GraphQL queries over HTTP
-        graph::spawn(async move { graphql_server.start(http_port).await });
+        graph::spawn(async move {
+            graphql_server
+                .start(http_port, CancellationToken::new())
+                .await
+        });
 
         // Run the index node server
-        graph::spawn(async move { index_node_server.start(index_node_port).await });
+        graph::spawn(async move {
+            index_node_server
+                .start(index_node_port, CancellationToken::new())
+                .await
+        });
 
         graph::spawn(async move {
             metrics_server
-                .start(metrics_port)
+                .start(metrics_port, CancellationToken::new())
                 .await
                 .expect("Failed to start metrics server")
         });
@@ -739,7 +749,7 @@ async fn start_graphman_server(port: u16, config: Option<GraphmanServerConfig<'_
         .unwrap_or_else(|err| panic!("Invalid graphman server configuration: {err:#}"));
 
     server
-        .start(port)
+        .start(port, CancellationToken::new())
         .await
         .unwrap_or_else(|err| panic!("Failed to start graphman server: {err:#}"));
 }

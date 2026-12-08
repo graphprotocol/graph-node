@@ -7,6 +7,7 @@ use graph::hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE};
 
 use graph::prelude::*;
 use graph::prometheus::{Encoder, Registry, TextEncoder};
+use graph::tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct PrometheusMetricsServer {
@@ -23,7 +24,11 @@ impl PrometheusMetricsServer {
     }
 
     /// Creates a new Tokio task that, when spawned, brings up the index node server.
-    pub async fn start(&self, port: u16) -> Result<ServerHandle, anyhow::Error> {
+    pub async fn start(
+        &self,
+        port: u16,
+        shutdown: CancellationToken,
+    ) -> Result<ServerHandle, anyhow::Error> {
         let logger = self.logger.clone();
 
         info!(
@@ -32,7 +37,7 @@ impl PrometheusMetricsServer {
         );
 
         let server = self.clone();
-        start(logger, port, move |_| {
+        start(logger, port, shutdown, move |_| {
             let server = server.clone();
             async move {
                 let metric_families = server.registry.gather();
