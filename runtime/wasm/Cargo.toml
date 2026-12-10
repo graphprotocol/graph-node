@@ -8,7 +8,7 @@ license.workspace = true
 async-trait = { workspace = true }
 hex = "0.4.3"
 graph = { path = "../../graph" }
-bs58 = "0.4.0"
+bs58 = "0.5.1"
 graph-runtime-derive = { path = "../derive" }
 semver = { workspace = true }
 anyhow = { workspace = true }
