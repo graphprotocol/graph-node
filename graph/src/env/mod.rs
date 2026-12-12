@@ -2,6 +2,7 @@ mod graphql;
 mod mappings;
 mod store;
 
+use std::num::NonZeroUsize;
 use std::{collections::HashSet, env::VarError, fmt, str::FromStr, time::Duration};
 
 use envconfig::Envconfig;
@@ -125,6 +126,10 @@ pub struct EnvVars {
     pub log_poi_events: bool,
     /// Set by the environment variable `GRAPH_LOG`.
     pub log_levels: Option<String>,
+    /// Number of records the channel of each terminal logger can hold.
+    /// Set by the environment variable `GRAPH_LOG_CHANNEL_SIZE`. The
+    /// default value is 20000.
+    pub log_channel_size: NonZeroUsize,
     /// Set by the flag `EXPERIMENTAL_STATIC_FILTERS`. Off by default.
     pub experimental_static_filters: bool,
     /// Set by the environment variable
@@ -334,6 +339,7 @@ impl EnvVars {
             log_time_format: inner.log_time_format,
             log_poi_events: inner.log_poi_events.0,
             log_levels: inner.log_levels,
+            log_channel_size: inner.log_channel_size,
             experimental_static_filters: inner.experimental_static_filters.0,
             subgraph_version_switching_mode: inner.subgraph_version_switching_mode,
             kill_if_unresponsive: inner.kill_if_unresponsive.0,
@@ -528,6 +534,8 @@ struct Inner {
     log_poi_events: EnvVarBoolean,
     #[envconfig(from = "GRAPH_LOG")]
     log_levels: Option<String>,
+    #[envconfig(from = "GRAPH_LOG_CHANNEL_SIZE", default = "20000")]
+    log_channel_size: NonZeroUsize,
     #[envconfig(from = "EXPERIMENTAL_STATIC_FILTERS", default = "false")]
     experimental_static_filters: EnvVarBoolean,
     #[envconfig(
@@ -683,5 +691,37 @@ where
             Ok(x) => Ok(Self(x)),
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use envconfig::Envconfig;
+
+    use super::Inner;
+
+    fn inner(vars: &[(&str, &str)]) -> Result<Inner, envconfig::Error> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Inner::init_from_hashmap(&vars)
+    }
+
+    #[test]
+    fn log_channel_size() {
+        assert_eq!(inner(&[]).unwrap().log_channel_size.get(), 20_000);
+        assert_eq!(
+            inner(&[("GRAPH_LOG_CHANNEL_SIZE", "200000")])
+                .unwrap()
+                .log_channel_size
+                .get(),
+            200_000
+        );
+        assert!(inner(&[("GRAPH_LOG_CHANNEL_SIZE", "0")]).is_err());
+        assert!(inner(&[("GRAPH_LOG_CHANNEL_SIZE", "-1")]).is_err());
+        assert!(inner(&[("GRAPH_LOG_CHANNEL_SIZE", "lots")]).is_err());
     }
 }

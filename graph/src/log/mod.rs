@@ -21,6 +21,7 @@ use slog::*;
 use slog_async;
 use slog_envlogger;
 use slog_term::*;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -47,7 +48,7 @@ pub fn logger_with_levels(show_debug: bool, levels: Option<&str>) -> Logger {
     let use_color = io::stdout().is_terminal();
     let decorator = slog_term::TermDecorator::new().build();
     let drain = CustomFormat::new(decorator, use_color).fuse();
-    let drain = FilteredAsync::new(drain, show_debug, levels, 20000).fuse();
+    let drain = FilteredAsync::new(drain, show_debug, levels, ENV_VARS.log_channel_size).fuse();
     Logger::root(drain, o!())
 }
 
@@ -72,13 +73,13 @@ struct FilteredAsync {
 }
 
 impl FilteredAsync {
-    fn new<D>(drain: D, show_debug: bool, levels: Option<&str>, chan_size: usize) -> Self
+    fn new<D>(drain: D, show_debug: bool, levels: Option<&str>, chan_size: NonZeroUsize) -> Self
     where
         D: Drain<Ok = (), Err = Never> + Send + 'static,
     {
         let channel = Arc::new(DropReportingChannel {
             core: slog_async::AsyncCore::custom(drain)
-                .chan_size(chan_size)
+                .chan_size(chan_size.get())
                 .build(),
             dropped: AtomicUsize::new(0),
         });
@@ -646,6 +647,7 @@ mod tests {
         levels: Option<&str>,
         chan_size: usize,
     ) -> Logger {
+        let chan_size = NonZeroUsize::new(chan_size).unwrap();
         Logger::root(
             FilteredAsync::new(drain, show_debug, levels, chan_size).fuse(),
             o!(),
