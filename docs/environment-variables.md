@@ -181,6 +181,17 @@ those.
   done with GraphMan or via the PostgreSQL command line.
 - `GRAPH_LOG`: control log levels, the same way that `RUST_LOG` is described
   [here](https://docs.rs/env_logger/0.6.0/env_logger/)
+- `GRAPH_LOG_CHANNEL_SIZE`: Number of log records that can wait to be
+  written to the terminal. Records that pass the `GRAPH_LOG` filter go
+  through a channel of this size to a thread that writes them out; when
+  the channel is full, new records are dropped and a `logger dropped
+  messages due to channel overflow` error reports how many. Each terminal
+  logger, one per call to `graph::log::logger` or
+  `graph::log::logger_with_levels`, has its own channel of this size and
+  its own writer thread. A channel takes about 105 bytes per slot,
+  allocated up front, plus about 232 bytes for each typical record waiting
+  in it, so a full channel needs roughly 340 bytes per slot. Must be at
+  least 1. Defaults to 20000.
 - `THEGRAPH_STORE_POSTGRES_DIESEL_URL`: postgres instance used when running
   tests. Set to `postgresql://<DBUSER>:<DBPASSWORD>@<DBHOST>:<DBPORT>/<DBNAME>`
 - `GRAPH_KILL_IF_UNRESPONSIVE`: If set, the process will be killed if unresponsive.
