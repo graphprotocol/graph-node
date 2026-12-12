@@ -21,6 +21,7 @@ use slog::*;
 use slog_async;
 use slog_envlogger;
 use slog_term::*;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
@@ -43,12 +44,19 @@ pub fn logger(show_debug: bool) -> Logger {
     logger_with_levels(show_debug, ENV_VARS.log_levels.as_deref())
 }
 
-/// How many records the asynchronous log drains buffer; when the buffer is
-/// full, records are dropped and the number dropped is reported
+/// How many records the asynchronous drain of the split logger buffers;
+/// when the buffer is full, records are dropped and the number dropped is
+/// reported
 pub(crate) const LOG_CHANNEL_SIZE: usize = 20_000;
 
 pub fn logger_with_levels(show_debug: bool, levels: Option<&str>) -> Logger {
-    let drain = FilteredAsync::new(terminal_drain(), show_debug, levels, LOG_CHANNEL_SIZE).fuse();
+    let drain = FilteredAsync::new(
+        terminal_drain(),
+        show_debug,
+        levels,
+        ENV_VARS.log_channel_size,
+    )
+    .fuse();
     Logger::root(drain, o!())
 }
 
@@ -59,7 +67,7 @@ pub fn logger_with_guard(show_debug: bool) -> (Logger, LogGuard) {
         terminal_drain(),
         show_debug,
         ENV_VARS.log_levels.as_deref(),
-        LOG_CHANNEL_SIZE,
+        ENV_VARS.log_channel_size,
     );
     (Logger::root(drain.ignore_res(), o!()), guard)
 }
@@ -91,12 +99,12 @@ struct FilteredAsync {
 }
 
 impl FilteredAsync {
-    fn new<D>(drain: D, show_debug: bool, levels: Option<&str>, chan_size: usize) -> Self
+    fn new<D>(drain: D, show_debug: bool, levels: Option<&str>, chan_size: NonZeroUsize) -> Self
     where
         D: Drain<Ok = (), Err = Never> + Send + 'static,
     {
         let core = slog_async::AsyncCore::custom(drain)
-            .chan_size(chan_size)
+            .chan_size(chan_size.get())
             .build();
         Self::with_core(core, show_debug, levels)
     }
@@ -108,13 +116,13 @@ impl FilteredAsync {
         drain: D,
         show_debug: bool,
         levels: Option<&str>,
-        chan_size: usize,
+        chan_size: NonZeroUsize,
     ) -> (Self, LogGuard)
     where
         D: Drain<Ok = (), Err = Never> + Send + 'static,
     {
         let (core, guard) = slog_async::AsyncCore::custom(drain)
-            .chan_size(chan_size)
+            .chan_size(chan_size.get())
             .build_with_guard();
         let drain = Self::with_core(core, show_debug, levels);
         let guard = LogGuard {
@@ -708,6 +716,7 @@ mod tests {
         levels: Option<&str>,
         chan_size: usize,
     ) -> Logger {
+        let chan_size = NonZeroUsize::new(chan_size).unwrap();
         Logger::root(
             FilteredAsync::new(drain, show_debug, levels, chan_size).fuse(),
             o!(),
@@ -1007,7 +1016,8 @@ mod tests {
             "ERRO slog-async: logger dropped messages due to channel overflow count=1";
 
         let gated = GatedDrain::new(false);
-        let (drain, guard) = FilteredAsync::with_guard(gated.clone(), false, None, CHAN_SIZE);
+        let chan_size = NonZeroUsize::new(CHAN_SIZE).unwrap();
+        let (drain, guard) = FilteredAsync::with_guard(gated.clone(), false, None, chan_size);
         let logger = Logger::root(drain.ignore_res(), o!());
 
         // The worker thread takes the first record and blocks on it.
