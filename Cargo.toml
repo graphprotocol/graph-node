@@ -88,7 +88,7 @@ redis = { version = "1.2.2", features = [
     "tokio-comp",
 ] }
 regex = "1.5.4"
-reqwest = "0.12.23"
+reqwest = "0.13.2"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1.0.126", features = ["rc"] }
 serde_derive = "1.0.125"
@@ -98,9 +98,9 @@ serde_yaml = "0.9.21"
 slog = { version = "2.8.2", features = ["release_max_level_trace", "max_level_trace"] }
 slog-async = "2.5.0"
 slog-term = "2.7.0"
-sqlparser = { version = "0.62.0", features = ["visitor"] }
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 strum = { version = "0.28", features = ["derive"] }
-syn = { version = "2.0.117", features = ["full"] }
+syn = { version = "3.0.10", features = ["full"] }
 test-store = { path = "./store/test-store" }
 thiserror = "2.0.18"
 deadpool = { version = "0.13", features = ["rt_tokio_1", "managed"] }
@@ -118,11 +118,11 @@ wasmtime = { version = "46.0.0", features = ["async"] }
 rand = { version = "0.9.2", features = ["os_rng"] }
 url = "2.5.8"
 
-arrow = { version = "=59.3.3" }
-parquet = { version = "=59.3.3" }
+arrow = { version = "=60.2.0" }
+parquet = { version = "=60.2.0" }
 futures = "0.3.31"
 indoc = "2.0.7"
-parking_lot = "0.12.4"
+parking_lot = "0.13.0"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
