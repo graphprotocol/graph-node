@@ -538,6 +538,10 @@ impl<'s> RawQuery<'s> {
                         let max_entities = qast::get_argument_value(&field.arguments, "first")
                             .and_then(|arg| match arg {
                                 q::Value::Int(n) => Some(n.as_i64()? as u64),
+                                q::Value::Variable(name) => match self.variables.get(name) {
+                                    Some(r::Value::Int(n)) => u64::try_from(*n).ok(),
+                                    _ => None,
+                                },
                                 _ => None,
                             })
                             .unwrap_or(EntityRange::FIRST as u64);
