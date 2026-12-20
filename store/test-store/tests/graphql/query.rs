@@ -1828,6 +1828,33 @@ fn query_complexity() {
             QueryError::ExecutionError(QueryExecutionError::TooComplex(1_010_200, _)) => (),
             _ => panic!("did not catch complexity"),
         };
+    });
+
+    // `first` passed as a variable counts the same as a literal `first`.
+    const QUERY3: &str = "query q($first: Int) {
+        musicians(orderBy: id) {
+            name
+            bands(first: $first, orderBy: id) {
+                name
+                members(first: 100, orderBy: id) {
+                    name
+                }
+            }
+        }
+    }";
+    let args = |first: i32| {
+        let mut args = QueryArgs::from((QUERY3, object! { first: first }));
+        args.max_complexity = Some(1_010_100);
+        args
+    };
+    run_query(args(100), |result, _| {
+        assert!(!result.has_errors());
+    });
+    run_query(args(1000), |result, _| {
+        match result.to_result().unwrap_err()[0] {
+            QueryError::ExecutionError(QueryExecutionError::TooComplex(_, 1_010_100)) => (),
+            _ => panic!("did not catch complexity of a variable `first`"),
+        };
     })
 }
 
