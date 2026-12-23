@@ -344,35 +344,13 @@ async fn eth_call(
         Ok((result, source)) => (Ok(result), source),
         Err(e) => (Err(e), call::Source::Rpc),
     };
-    let result = match result {
-        Ok(res) => Ok(res),
-
-        // Any error reported by the Ethereum node could be due to the block no longer being on
-        // the main chain. This is very unespecific but we don't want to risk failing a
-        // subgraph due to a transient error such as a reorg.
-        Err(ContractCallError::AlloyError(e)) => {
-            Err(HostExportError::PossibleReorg(anyhow::anyhow!(
-                "Ethereum node returned an error when calling function \"{}\" of contract \"{}\": {}",
-                unresolved_call.function_name,
-                unresolved_call.contract_name,
-                e
-            )))
-        }
-
-        // Also retry on timeouts.
-        Err(ContractCallError::Timeout) => Err(HostExportError::PossibleReorg(anyhow::anyhow!(
-            "Ethereum node did not respond when calling function \"{}\" of contract \"{}\"",
-            unresolved_call.function_name,
-            unresolved_call.contract_name,
-        ))),
-
-        Err(e) => Err(HostExportError::Unknown(anyhow::anyhow!(
-            "Failed to call function \"{}\" of contract \"{}\": {}",
-            unresolved_call.function_name,
-            unresolved_call.contract_name,
-            e
-        ))),
-    };
+    let result = result.map_err(|e| {
+        call_error_to_host_error(
+            e,
+            &unresolved_call.function_name,
+            &unresolved_call.contract_name,
+        )
+    });
 
     let elapsed = start_time.elapsed();
 
@@ -408,6 +386,38 @@ async fn eth_call(
     result
 }
 
+fn call_error_to_host_error(
+    err: ContractCallError,
+    function_name: &str,
+    contract_name: &str,
+) -> HostExportError {
+    match err {
+        // Any error reported by the Ethereum node could be due to the block no longer being on
+        // the main chain. This is very unespecific but we don't want to risk failing a
+        // subgraph due to a transient error such as a reorg.
+        ContractCallError::AlloyError(e) => HostExportError::PossibleReorg(anyhow!(
+            "Ethereum node returned an error when calling function \"{function_name}\" of contract \"{contract_name}\": {e}"
+        )),
+
+        // Also retry on timeouts.
+        ContractCallError::Timeout => HostExportError::PossibleReorg(anyhow!(
+            "Ethereum node did not respond when calling function \"{function_name}\" of contract \"{contract_name}\""
+        )),
+
+        // These only depend on the ABI and the arguments passed by the mapping, so retrying
+        // can't succeed.
+        e @ (ContractCallError::ABIError(_)
+        | ContractCallError::TypeError(_, _)
+        | ContractCallError::EncodingError(_)) => HostExportError::Deterministic(anyhow!(
+            "Failed to call function \"{function_name}\" of contract \"{contract_name}\": {e}"
+        )),
+
+        e @ ContractCallError::Internal(_) => HostExportError::Unknown(anyhow!(
+            "Failed to call function \"{function_name}\" of contract \"{contract_name}\": {e}"
+        )),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UnresolvedContractCall {
     pub contract_name: String,
@@ -428,4 +438,32 @@ fn values_to_string(values: &[abi::DynSolValue]) -> String {
         .map(|x| x.to_string())
         .collect_vec()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_call_arguments_are_deterministic_errors() {
+        let convert = |e| call_error_to_host_error(e, "balanceOf", "ERC20");
+
+        for err in [
+            ContractCallError::ABIError(anyhow!("bad type")),
+            ContractCallError::TypeError(abi::DynSolValue::Bool(true), abi::DynSolType::Address),
+            ContractCallError::EncodingError(anyhow!("unexpected number of values")),
+        ] {
+            let err = convert(err);
+            assert!(matches!(err, HostExportError::Deterministic(_)), "{err:?}");
+        }
+
+        assert!(matches!(
+            convert(ContractCallError::Timeout),
+            HostExportError::PossibleReorg(_)
+        ));
+        assert!(matches!(
+            convert(ContractCallError::Internal("oops".to_string())),
+            HostExportError::Unknown(_)
+        ));
+    }
 }
