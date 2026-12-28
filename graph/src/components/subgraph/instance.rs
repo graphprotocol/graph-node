@@ -131,8 +131,11 @@ impl BlockState {
         processed_data_sources.extend(other.processed_data_sources);
         persisted_data_sources.extend(other.persisted_data_sources);
         metrics.extend(other.metrics);
-        *write_capacity_remaining =
-            write_capacity_remaining.saturating_sub(other.write_capacity_remaining);
+        // `other` started out with the full capacity, so only count what it used.
+        let other_used = ENV_VARS
+            .block_write_capacity
+            .saturating_sub(other.write_capacity_remaining);
+        *write_capacity_remaining = write_capacity_remaining.saturating_sub(other_used);
     }
 
     pub fn has_created_data_sources(&self) -> bool {
@@ -226,4 +229,46 @@ pub struct BlockStateCheckpoint {
     persisted_data_sources_count: usize,
     processed_data_sources_count: usize,
     deterministic_errors_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::store::EmptyStore;
+    use crate::data::subgraph::{DeploymentHash, LATEST_VERSION};
+    use crate::schema::InputSchema;
+
+    fn block_state(write_capacity_used: usize) -> BlockState {
+        let schema = InputSchema::parse(
+            LATEST_VERSION,
+            "type Thing @entity { id: ID! }",
+            DeploymentHash::new("test").unwrap(),
+        )
+        .unwrap();
+        let mut state = BlockState::new(
+            EmptyStore::new(schema),
+            EntityLfuCache::new(),
+            SeqGenerator::new(0),
+        );
+        state.write_capacity_remaining -= write_capacity_used;
+        state
+    }
+
+    #[test]
+    fn extend_subtracts_used_write_capacity() {
+        let capacity = ENV_VARS.block_write_capacity;
+        let mut state = block_state(100);
+
+        // Nothing was written in the other state
+        state.extend(block_state(0));
+        assert_eq!(state.write_capacity_remaining, capacity - 100);
+
+        state.extend(block_state(30));
+        state.extend(block_state(20));
+        assert_eq!(state.write_capacity_remaining, capacity - 150);
+
+        // Together, the states used more than the capacity
+        state.extend(block_state(capacity));
+        assert_eq!(state.write_capacity_remaining, 0);
+    }
 }
