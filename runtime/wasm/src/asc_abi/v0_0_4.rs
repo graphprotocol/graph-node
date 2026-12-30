@@ -49,7 +49,8 @@ impl ArrayBuffer {
 
     /// Read `length` elements of type `T` starting at `byte_offset`.
     ///
-    /// Panics if that tries to read beyond the length of `self.content`.
+    /// Returns an error if `byte_offset` is beyond the end of `self.content`. If `self.content`
+    /// has fewer than `length` elements after `byte_offset`, returns only those.
     pub fn get<T: AscType>(
         &self,
         byte_offset: u32,
@@ -59,7 +60,11 @@ impl ArrayBuffer {
         let length = length as usize;
         let byte_offset = byte_offset as usize;
 
-        self.content[byte_offset..]
+        self.content
+            .get(byte_offset..)
+            .ok_or_else(|| {
+                DeterministicHostError::from(anyhow!("Attempted to read past end of array"))
+            })?
             .chunks(size_of::<T>())
             .take(length)
             .map(|asc_obj| T::from_asc_bytes(asc_obj, api_version))
@@ -326,5 +331,25 @@ impl<T: AscValue> Array<T> {
         self.buffer
             .read_ptr(heap, gas)?
             .get(0, self.length, heap.api_version())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_buffer_get_checks_byte_offset() {
+        let api_version = Version::new(0, 0, 4);
+        let buffer = ArrayBuffer::new(&[1u8, 2, 3]).unwrap();
+
+        assert_eq!(buffer.get::<u8>(1, 2, &api_version).unwrap(), vec![2, 3]);
+        // Reading from the end of the buffer is allowed, but there is nothing to read.
+        assert!(buffer.get::<u8>(3, 1, &api_version).unwrap().is_empty());
+
+        // The offset comes from WASM memory, so it must not cause a panic.
+        for byte_offset in [4, u32::MAX] {
+            buffer.get::<u8>(byte_offset, 1, &api_version).unwrap_err();
+        }
     }
 }
