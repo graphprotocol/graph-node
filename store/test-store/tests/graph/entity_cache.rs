@@ -1364,3 +1364,90 @@ fn load_related_includes_wallet_created_in_handler() {
         );
     });
 }
+
+/// Wallet "4" is moved from account "2" to account "3" by a write that does
+/// not set its balance, as a mapping does when it saves an entity that it
+/// has not loaded. Account "3"'s derived `wallets` collection must have the
+/// complete wallet, the same as `get` returns, also after another handler
+/// changes only the balance.
+#[test]
+fn load_related_returns_complete_wallet_after_partial_updates() {
+    run_store_test(|_cache, _store, _deployment, writable| async move {
+        let acc_3 = ACCOUNT_TYPE.parse_id("3").unwrap();
+        let wallet_4_key = WALLET_TYPE.parse_key("4").unwrap();
+        let request = LoadRelatedRequest {
+            entity_type: ACCOUNT_TYPE.clone(),
+            entity_field: "wallets".into(),
+            entity_id: acc_3.clone(),
+            causality_region: CausalityRegion::ONCHAIN,
+        };
+
+        let mut state = BlockState::new(
+            writable.clone(),
+            EntityLfuCache::new(),
+            SeqGenerator::new(10),
+        );
+
+        let account = Value::from(acc_3.clone());
+        let updates = [
+            (
+                entity! { LOAD_RELATED_SUBGRAPH => id: "4", account: account },
+                32,
+            ),
+            (
+                entity! { LOAD_RELATED_SUBGRAPH => id: "4", balance: 33_i32 },
+                33,
+            ),
+        ];
+        for (update, balance) in updates {
+            state.enter_handler();
+            state
+                .entity_cache
+                .set(wallet_4_key.clone(), update, None)
+                .await
+                .unwrap();
+
+            let result = state.entity_cache.load_related(&request).await.unwrap();
+            let wallet = state
+                .entity_cache
+                .get(&wallet_4_key, GetScope::Store)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(wallet.get("balance"), Some(&Value::Int(balance)));
+            assert_eq!(wallet.get("account"), Some(&Value::from(acc_3.clone())));
+            assert_eq!(result, vec![wallet.as_ref().clone()]);
+            state.exit_handler();
+        }
+    });
+}
+
+/// Like the previous test, but nothing has read wallet "4" from the store
+/// before `load_related` runs.
+#[test]
+fn load_related_reads_partially_updated_wallet_from_store() {
+    run_store_test(|mut cache, _store, _deployment, _writable| async move {
+        let acc_3 = ACCOUNT_TYPE.parse_id("3").unwrap();
+        let wallet_4_key = WALLET_TYPE.parse_key("4").unwrap();
+
+        // Unlike `set`, `append` does not look up the stored entity.
+        let account = Value::from(acc_3.clone());
+        cache.append(vec![EntityOperation::Set {
+            key: wallet_4_key.clone(),
+            data: entity! { LOAD_RELATED_SUBGRAPH => id: "4", account: account },
+        }]);
+
+        let request = LoadRelatedRequest {
+            entity_type: ACCOUNT_TYPE.clone(),
+            entity_field: "wallets".into(),
+            entity_id: acc_3.clone(),
+            causality_region: CausalityRegion::ONCHAIN,
+        };
+        let result = cache.load_related(&request).await.unwrap();
+
+        let wallet = cache.get(&wallet_4_key, GetScope::Store).await.unwrap();
+        let wallet = wallet.unwrap();
+        assert_eq!(wallet.get("balance"), Some(&Value::Int(32)));
+        assert_eq!(result, vec![wallet.as_ref().clone()]);
+    });
+}

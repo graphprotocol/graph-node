@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail};
 use std::borrow::Borrow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Debug};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -315,28 +315,66 @@ impl EntityCache {
             }
         }
 
-        let mut result = Vec::new();
+        let mut result: BTreeMap<EntityKey, Entity> = BTreeMap::new();
+        // Entities that an in-block write has moved into the matching set,
+        // or created. `stored` does not have them, so what we resolve for
+        // them is missing all fields that the write did not set.
+        let mut partial: BTreeSet<EntityKey> = BTreeSet::new();
         for key in candidates {
-            // Resolve the entity's final in-block state by layering
-            // store baseline, then self.updates, then self.handler_updates.
-            // Each layer's op may mutate, replace, or remove the entity.
-            let mut entity: Option<Entity> = stored.get(key).cloned();
-            if let Some(op) = self.updates.get(key).cloned() {
-                entity = op.apply_to(&entity).map_err(|e| key.unknown_attribute(e))?;
-            }
-            if let Some(op) = self.handler_updates.get(key).cloned() {
-                entity = op.apply_to(&entity).map_err(|e| key.unknown_attribute(e))?;
-            }
-
-            // Include the entity only if its final state still matches the query.
-            if let Some(entity) = entity
+            // Include the entity only if its final state still matches the
+            // query. That is also right for entities that are not in
+            // `stored`: they only match if a write has set the field.
+            if let Some(entity) = self.apply_in_block(key, stored.get(key))?
                 && query.matches(key, &entity)
             {
-                result.push(entity);
+                if stored.contains_key(key) {
+                    result.insert(key.clone(), entity);
+                } else {
+                    partial.insert(key.clone());
+                }
             }
         }
 
-        Ok(result)
+        // Resolve the partial entities again, on top of what the store has.
+        let missing: BTreeSet<_> = partial
+            .iter()
+            .filter(|key| !self.current.contains_key(key))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let mut found = self.store.get_many(missing.clone()).await?;
+            for key in missing {
+                let entity = found.remove(&key).map(Arc::new);
+                self.current.insert(key, entity);
+            }
+        }
+        for key in partial {
+            // Unwrap: we just made sure that `current` has the key
+            let baseline = self.current.get(&key).unwrap().cheap_clone();
+            if let Some(entity) = self.apply_in_block(&key, baseline.as_deref())? {
+                result.insert(key, entity);
+            }
+        }
+
+        Ok(result.into_values().collect())
+    }
+
+    /// Resolve the current in-block state of an entity by applying
+    /// `updates` and then `handler_updates` to `baseline`, the entity at the
+    /// start of the block. Each of them may change, replace, or remove the
+    /// entity.
+    fn apply_in_block(
+        &self,
+        key: &EntityKey,
+        baseline: Option<&Entity>,
+    ) -> Result<Option<Entity>, StoreError> {
+        let mut entity = baseline.cloned();
+        for updates in [&self.updates, &self.handler_updates] {
+            if let Some(op) = updates.get(key).cloned() {
+                entity = op.apply_to(&entity).map_err(|e| key.unknown_attribute(e))?;
+            }
+        }
+        Ok(entity)
     }
 
     pub fn remove(&mut self, key: EntityKey) {
