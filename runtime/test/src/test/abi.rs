@@ -1,6 +1,8 @@
+use graph::runtime::{AscHeap, DeterministicHostError, asc_new};
 use graph::{abi, prelude::alloy::primitives::Address};
 use graph_runtime_wasm::asc_abi::class::{
-    ArrayBuffer, AscAddress, AscEnum, AscEnumArray, EthereumValueKind, StoreValueKind, TypedArray,
+    ArrayBuffer, AscAddress, AscBigDecimal, AscEnum, AscEnumArray, EthereumValueKind,
+    StoreValueKind, TypedArray,
 };
 
 use super::*;
@@ -565,6 +567,72 @@ async fn big_int_to_string_v0_0_4() {
 #[graph::test]
 async fn big_int_to_string_v0_0_5() {
     test_big_int_to_string(API_VERSION_0_0_5).await;
+}
+
+/// A `BigDecimal` as a mapping can build it, with an exponent that is any `BigInt`.
+struct RawBigDecimal {
+    digits: BigInt,
+    exp: BigInt,
+}
+
+#[async_trait]
+impl ToAscObj<AscBigDecimal> for RawBigDecimal {
+    async fn to_asc_obj<H: AscHeap + ?Sized>(
+        &self,
+        heap: &mut H,
+        gas: &GasCounter,
+    ) -> Result<AscBigDecimal, HostExportError> {
+        Ok(AscBigDecimal {
+            digits: asc_new(heap, &self.digits, gas).await?,
+            exp: asc_new(heap, &self.exp, gas).await?,
+        })
+    }
+}
+
+async fn test_big_decimal_exponent_range(api_version: Version) {
+    let mut instance = test_module(
+        "bigDecimalExponentRange",
+        mock_data_source(
+            &wasm_file_path("abi_store_value.wasm", api_version.clone()),
+            api_version.clone(),
+        ),
+        api_version,
+    )
+    .await;
+
+    let min_exp = BigInt::from(BigDecimal::MIN_EXP);
+    let max_exp = BigInt::from(BigDecimal::MAX_EXP);
+    let too_large_for_i64 = BigInt::from(i64::MAX) + BigInt::from(1);
+    let too_small_for_i64 = BigInt::from(i64::MIN) - BigInt::from(1);
+
+    for (exp, is_valid) in [
+        (min_exp.clone(), true),
+        (max_exp.clone(), true),
+        (min_exp - BigInt::from(1), false),
+        (max_exp + BigInt::from(1), false),
+        (too_large_for_i64, false),
+        (too_small_for_i64, false),
+        (BigInt::from(1) << 100, false),
+        (BigInt::from(-1) << 100, false),
+    ] {
+        let raw = RawBigDecimal {
+            digits: BigInt::from(1),
+            exp: exp.clone(),
+        };
+        let ptr = instance.asc_new(&raw).await.unwrap();
+        let result: Result<BigDecimal, DeterministicHostError> = instance.asc_get(ptr);
+        assert_eq!(result.is_ok(), is_valid, "exponent {exp}: {result:?}");
+    }
+}
+
+#[graph::test]
+async fn big_decimal_exponent_range_v0_0_4() {
+    test_big_decimal_exponent_range(API_VERSION_0_0_4).await;
+}
+
+#[graph::test]
+async fn big_decimal_exponent_range_v0_0_5() {
+    test_big_decimal_exponent_range(API_VERSION_0_0_5).await;
 }
 
 async fn test_invalid_discriminant(api_version: Version) {

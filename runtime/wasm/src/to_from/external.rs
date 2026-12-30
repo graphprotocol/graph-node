@@ -112,15 +112,28 @@ impl FromAscObj<AscBigDecimal> for BigDecimal {
         let digits: BigInt = asc_get(heap, big_decimal.digits, gas, depth)?;
         let exp: BigInt = asc_get(heap, big_decimal.exp, gas, depth)?;
 
+        let min_exp: i64 = BigDecimal::MIN_EXP.into();
+        let max_exp: i64 = BigDecimal::MAX_EXP.into();
+
+        // The exponent comes from the mapping and can be any `BigInt`, also one that does not fit
+        // into an `i64`.
         let bytes = exp.to_signed_bytes_le();
         let mut byte_array = if exp >= 0.into() { [0; 8] } else { [255; 8] };
-        byte_array[..bytes.len()].copy_from_slice(&bytes);
+        byte_array
+            .get_mut(..bytes.len())
+            .ok_or_else(|| {
+                DeterministicHostError::from(anyhow::anyhow!(
+                    "big decimal exponent with {} bytes is outside the `{}` to `{}` range",
+                    bytes.len(),
+                    min_exp,
+                    max_exp
+                ))
+            })?
+            .copy_from_slice(&bytes);
         let big_decimal = BigDecimal::new(digits, i64::from_le_bytes(byte_array));
 
         // Validate the exponent.
         let exp = -big_decimal.as_bigint_and_exponent().1;
-        let min_exp: i64 = BigDecimal::MIN_EXP.into();
-        let max_exp: i64 = BigDecimal::MAX_EXP.into();
         if exp < min_exp || max_exp < exp {
             Err(DeterministicHostError::from(anyhow::anyhow!(
                 "big decimal exponent `{}` is outside the `{}` to `{}` range",
