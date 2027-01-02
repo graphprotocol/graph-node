@@ -285,12 +285,16 @@ impl DeploymentStore {
             query, ENV_VARS.graphql.max_first
         );
         let query = diesel::sql_query(query);
+        let timeout_sql = sql_query_statement_timeout(STATEMENT_TIMEOUT.as_deref());
+        let session_setup = format!(
+            "set local search_path = pg_catalog; set local standard_conforming_strings=on; {timeout_sql}"
+        );
 
         let results = conn
-            .transaction(async |conn| {
-                if let Some(ref timeout_sql) = *STATEMENT_TIMEOUT {
-                    conn.batch_execute(timeout_sql).await?;
-                }
+            .build_transaction()
+            .read_only()
+            .run(async |conn| {
+                conn.batch_execute(&session_setup).await?;
 
                 // Execute the provided SQL query
                 query.load::<JSONData>(conn).await
@@ -2297,5 +2301,36 @@ impl PruneReporter for OngoingPruneReporter {
             "time_s" => self.start.elapsed().as_secs(),
             "analyze_time_s" => self.analyze_duration.as_secs()
         )
+    }
+}
+
+const DEFAULT_SQL_QUERY_STATEMENT_TIMEOUT: &str = "set local statement_timeout=30000";
+
+fn sql_query_statement_timeout(configured: Option<&str>) -> &str {
+    configured.unwrap_or(DEFAULT_SQL_QUERY_STATEMENT_TIMEOUT)
+}
+
+#[cfg(test)]
+mod sql_timeout_tests {
+    use super::{DEFAULT_SQL_QUERY_STATEMENT_TIMEOUT, sql_query_statement_timeout};
+
+    #[test]
+    fn sql_query_timeout_uses_default_when_unconfigured() {
+        assert_eq!(
+            sql_query_statement_timeout(None),
+            DEFAULT_SQL_QUERY_STATEMENT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn sql_query_timeout_respects_configured_value() {
+        assert_eq!(
+            sql_query_statement_timeout(Some("set local statement_timeout=5000")),
+            "set local statement_timeout=5000"
+        );
+        assert_eq!(
+            sql_query_statement_timeout(Some("set local statement_timeout=0")),
+            "set local statement_timeout=0"
+        );
     }
 }

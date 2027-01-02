@@ -66,8 +66,8 @@ Most of these are fairly easy to address:
 
 - bind variables/query parameters are not supported, only literal SQL
   queries
-* queries must finish within `GRAPH_SQL_STATEMENT_TIMEOUT` (unlimited by
-  default)
+* queries must finish within `GRAPH_SQL_STATEMENT_TIMEOUT` (30 seconds by
+  default for SQL queries)
 * queries are always executed at the subgraph head. It would be easy to add
   a way to specify a block at which the query should be executed
 * the interface right now pretty much exposes the raw SQL schema for a
@@ -82,7 +82,7 @@ Most of these are fairly easy to address:
   binary data uses Postgres' notation for hex strings
 * because of how broad the supported SQL is, it is pretty easy to issue
   queries that take a very long time. It will therefore not be hard to take
-  down a `graph-node`, especially when no query timeout is set
+  down a `graph-node`, especially when the query timeout is raised or disabled
 
 Most importantly: while quite a bit of effort has been put into making this
 interface safe, in particular, making sure it's not possible to write
