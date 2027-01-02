@@ -1,9 +1,10 @@
 use graph::prelude::BlockNumber;
 use graph::schema::AggregationInterval;
 use sqlparser::ast::{
-    Cte, Expr, FunctionArg, FunctionArgExpr, Ident, LimitClause, ObjectName, ObjectNamePart,
-    Offset, Query, SetExpr, Statement, TableAlias, TableFactor, TableFunctionArgs, Value,
-    ValueWithSpan, VisitMut, VisitorMut,
+    AccessExpr, ArrayElemTypeDef, BinaryOperator, Cte, DataType, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, LimitClause, ObjectName,
+    ObjectNamePart, Offset, Query, SetExpr, Statement, TableAlias, TableFactor, TableFunctionArgs,
+    TypedString, Value, ValueWithSpan, VisitMut, VisitorMut, With,
 };
 use sqlparser::parser::Parser;
 use std::fmt::Display;
@@ -37,6 +38,18 @@ pub enum Error {
     UnsupportedOffset(u32, u32),
     #[error("Qualified table names are not supported: {0}")]
     NoQualifiedTables(String),
+    #[error("Row locking clauses are not supported.")]
+    UnsupportedLockClause,
+    #[error("Unsupported table expression.")]
+    UnsupportedTableFactor,
+    #[error("Unsupported literal expression.")]
+    UnsupportedLiteral,
+    #[error("Unsupported operator expression.")]
+    UnsupportedOperator,
+    #[error("Unsupported type modifier.")]
+    UnsupportedTypeModifier,
+    #[error("Unsupported data type.")]
+    UnsupportedDataType,
     #[error("Internal error: {0}")]
     Internal(String),
 }
@@ -63,7 +76,7 @@ impl From<&Ident> for TableName {
         // lowercase
         match quote_style {
             Some(_) => Self(value.clone()),
-            None => Self(value.to_lowercase()),
+            None => Self(value.to_ascii_lowercase()),
         }
     }
 }
@@ -106,12 +119,17 @@ impl CteStack {
         self.stack.clear();
     }
 
-    fn add_ctes(&mut self, ctes: &[Cte]) -> ControlFlow<Error> {
+    fn add_cte(&mut self, cte: &Cte) -> ControlFlow<Error> {
         let Some(entry) = self.stack.last_mut() else {
             return ControlFlow::Break(Error::Internal("CTE stack is empty".into()));
         };
+        entry.insert(TableName::from(&cte.alias.name));
+        ControlFlow::Continue(())
+    }
+
+    fn add_ctes(&mut self, ctes: &[Cte]) -> ControlFlow<Error> {
         for cte in ctes {
-            entry.insert(TableName::from(&cte.alias.name));
+            self.add_cte(cte)?;
         }
         ControlFlow::Continue(())
     }
@@ -120,6 +138,7 @@ impl CteStack {
 pub struct Validator<'a> {
     layout: &'a Layout,
     ctes: CteStack,
+    saved_withs: Vec<Option<With>>,
     block: BlockNumber,
     max_limit: u32,
     max_offset: u32,
@@ -130,6 +149,7 @@ impl<'a> Validator<'a> {
         Self {
             layout,
             ctes: Default::default(),
+            saved_withs: Vec::new(),
             block,
             max_limit,
             max_offset,
@@ -137,7 +157,7 @@ impl<'a> Validator<'a> {
     }
 
     fn validate_function_name(&self, name: &ObjectName) -> ControlFlow<Error> {
-        let name = name.to_string().to_lowercase();
+        let name = name.to_string().to_ascii_lowercase();
         if ALLOWED_FUNCTIONS.contains(name.as_str()) {
             ControlFlow::Continue(())
         } else {
@@ -145,8 +165,89 @@ impl<'a> Validator<'a> {
         }
     }
 
+    fn validate_set_expr(&self, set_expr: &SetExpr) -> ControlFlow<Error> {
+        match set_expr {
+            SetExpr::Select(select) => {
+                if select.into.is_some() || !select.optimizer_hints.is_empty() {
+                    return ControlFlow::Break(Error::NotSelectQuery);
+                }
+                ControlFlow::Continue(())
+            }
+            SetExpr::Query(_) | SetExpr::Values(_) => ControlFlow::Continue(()),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.validate_set_expr(left)?;
+                self.validate_set_expr(right)
+            }
+            SetExpr::Table(_)
+            | SetExpr::Insert(_)
+            | SetExpr::Update(_)
+            | SetExpr::Delete(_)
+            | SetExpr::Merge(_) => ControlFlow::Break(Error::NotSelectQuery),
+        }
+    }
+
+    fn validate_data_type(&self, data_type: &DataType) -> ControlFlow<Error> {
+        match data_type {
+            DataType::Regclass
+            | DataType::Datetime64(_, _)
+            | DataType::Table(_)
+            | DataType::NamedTable { .. }
+            | DataType::Struct(_, _)
+            | DataType::Tuple(_)
+            | DataType::Map(_, _)
+            | DataType::Union(_)
+            | DataType::Nested(_)
+            | DataType::Nullable(_)
+            | DataType::LowCardinality(_) => ControlFlow::Break(Error::UnsupportedDataType),
+            DataType::Custom(name, modifiers) => {
+                if name.0.len() != 1 {
+                    return ControlFlow::Break(Error::UnsupportedDataType);
+                }
+                let type_name = match &name.0[0] {
+                    ObjectNamePart::Identifier(ident) => TableName::from(ident),
+                    ObjectNamePart::Function(_) => {
+                        return ControlFlow::Break(Error::UnsupportedDataType);
+                    }
+                };
+                let ty = type_name.as_str();
+                if ty.starts_with("reg")
+                    || ty.starts_with("_reg")
+                    || matches!(ty, "aclitem" | "_aclitem")
+                {
+                    return ControlFlow::Break(Error::UnsupportedDataType);
+                }
+                if !modifiers
+                    .iter()
+                    .all(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return ControlFlow::Break(Error::UnsupportedTypeModifier);
+                }
+                ControlFlow::Continue(())
+            }
+            DataType::Array(elem) => match elem {
+                ArrayElemTypeDef::None => ControlFlow::Continue(()),
+                ArrayElemTypeDef::AngleBracket(inner)
+                | ArrayElemTypeDef::SquareBracket(inner, _)
+                | ArrayElemTypeDef::Parenthesis(inner) => self.validate_data_type(inner),
+            },
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn validate_table_alias(&self, alias: Option<&TableAlias>) -> ControlFlow<Error> {
+        if let Some(alias) = alias {
+            for col in &alias.columns {
+                if let Some(data_type) = &col.data_type {
+                    self.validate_data_type(data_type)?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     pub fn validate_statements(&mut self, statements: &mut Vec<Statement>) -> Result<(), Error> {
         self.ctes.clear();
+        self.saved_withs.clear();
 
         if statements.len() > 1 {
             return Err(Error::MultiStatementUnSupported);
@@ -198,25 +299,25 @@ impl<'a> Validator<'a> {
                 },
                 _ => return ControlFlow::Break(Error::UnsupportedLimitOffset),
             }
+        }
 
-            if let Some(Offset { value, .. }) = offset {
-                match value {
-                    Expr::Value(ValueWithSpan {
-                        value: Value::Number(s, _),
-                        span: _,
-                    }) => match s.parse::<u32>() {
-                        Err(_) => return ControlFlow::Break(Error::UnsupportedLimitOffset),
-                        Ok(offset) => {
-                            if offset > self.max_offset {
-                                return ControlFlow::Break(Error::UnsupportedOffset(
-                                    offset,
-                                    self.max_offset,
-                                ));
-                            }
+        if let Some(Offset { value, .. }) = offset {
+            match value {
+                Expr::Value(ValueWithSpan {
+                    value: Value::Number(s, _),
+                    span: _,
+                }) => match s.parse::<u32>() {
+                    Err(_) => return ControlFlow::Break(Error::UnsupportedLimitOffset),
+                    Ok(offset) => {
+                        if offset > self.max_offset {
+                            return ControlFlow::Break(Error::UnsupportedOffset(
+                                offset,
+                                self.max_offset,
+                            ));
                         }
-                    },
-                    _ => return ControlFlow::Break(Error::UnsupportedLimitOffset),
-                }
+                    }
+                },
+                _ => return ControlFlow::Break(Error::UnsupportedLimitOffset),
             }
         }
         ControlFlow::Continue(())
@@ -234,31 +335,52 @@ impl VisitorMut for Validator<'_> {
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        // Add common table expressions to the set of known tables
         self.ctes.enter_query();
-        if let Some(ref with) = query.with {
-            self.ctes.add_ctes(&with.cte_tables)?;
+
+        if !query.locks.is_empty() {
+            return ControlFlow::Break(Error::UnsupportedLockClause);
         }
 
-        match *query.body {
-            SetExpr::Select(_) | SetExpr::Query(_) => { /* permitted */ }
-            SetExpr::SetOperation { .. } => { /* permitted */ }
-            SetExpr::Table(_) => { /* permitted */ }
-            SetExpr::Values(_) => { /* permitted */ }
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
-                return ControlFlow::Break(Error::NotSelectQuery);
+        if query.for_clause.is_some() {
+            return ControlFlow::Break(Error::NotSelectQuery);
+        }
+
+        self.validate_set_expr(&query.body)?;
+        self.validate_limit_offset(query)?;
+
+        // Validate CTEs in PostgreSQL's scoping order before visiting the main
+        // query body. Detach `query.with` so the visitor does not traverse the
+        // CTEs a second time, and restore it in `post_visit_query`.
+        let with = query.with.take();
+        if let Some(mut with) = with {
+            if with.recursive {
+                self.ctes.add_ctes(&with.cte_tables)?;
+                for cte in &mut with.cte_tables {
+                    self.validate_table_alias(Some(&cte.alias))?;
+                    cte.visit(self)?;
+                }
+            } else {
+                for cte in &mut with.cte_tables {
+                    self.validate_table_alias(Some(&cte.alias))?;
+                    cte.visit(self)?;
+                    self.ctes.add_cte(cte)?;
+                }
             }
+            self.saved_withs.push(Some(with));
+        } else {
+            self.saved_withs.push(None);
         }
 
-        self.validate_limit_offset(query)
+        ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        query.with = self.saved_withs.pop().flatten();
         self.ctes.exit_query();
         ControlFlow::Continue(())
     }
 
-    /// Invoked for any table function in the AST.
+    /// Invoked for any table factor in the AST.
     /// See [TableFactor::Table.args](sqlparser::ast::TableFactor::Table::args) for more details identifying a table function
     fn post_visit_table_factor(
         &mut self,
@@ -279,128 +401,249 @@ impl VisitorMut for Validator<'_> {
             }
         }
 
-        if let TableFactor::Table {
-            name, args, alias, ..
-        } = table_factor
-        {
-            if name.0.len() != 1 {
-                // We do not support schema qualified table names
-                return ControlFlow::Break(Error::NoQualifiedTables(name.to_string()));
-            }
-            let table_name = match &name.0[0] {
-                ObjectNamePart::Identifier(ident) => TableName::from(ident),
-                ObjectNamePart::Function(_) => {
+        match table_factor {
+            TableFactor::Table {
+                name, args, alias, ..
+            } => {
+                self.validate_table_alias(alias.as_ref())?;
+
+                if name.0.len() != 1 {
+                    // We do not support schema qualified table names
                     return ControlFlow::Break(Error::NoQualifiedTables(name.to_string()));
                 }
-            };
-
-            // CTES override subgraph tables
-            if self.ctes.contains(&table_name) && args.is_none() {
-                return ControlFlow::Continue(());
-            }
-
-            let table = match (self.layout.table(table_name.as_str()), args) {
-                (None, None) => {
-                    return ControlFlow::Break(Error::UnknownTable(table_name.to_string()));
-                }
-                (Some(_), Some(_)) => {
-                    // Table exists but has args, must be a function
-                    return self.validate_function_name(name);
-                }
-                (None, Some(args)) => {
-                    // Table does not exist but has args, is either an
-                    // aggregation table in the form <name>(<interval>) or
-                    // must be a function
-
-                    if !self.layout.has_aggregation(table_name.as_str()) {
-                        // Not an aggregation, must be a function
-                        return self.validate_function_name(name);
+                let table_name = match &name.0[0] {
+                    ObjectNamePart::Identifier(ident) => TableName::from(ident),
+                    ObjectNamePart::Function(_) => {
+                        return ControlFlow::Break(Error::NoQualifiedTables(name.to_string()));
                     }
+                };
 
-                    let TableFunctionArgs { args, settings } = args;
-                    if settings.is_some() {
-                        // We do not support settings on aggregation tables
-                        return ControlFlow::Break(Error::InvalidAggregationSyntax(
-                            table_name.to_string(),
-                        ));
+                // CTES override subgraph tables
+                if self.ctes.contains(&table_name) && args.is_none() {
+                    // Always emit explicit `AS` for aliased CTEs and quote unquoted `only`
+                    // so PostgreSQL never parses `FROM only <ident>` as `FROM ONLY <relation>`.
+                    if let Some(alias) = alias.as_mut() {
+                        alias.explicit = true;
                     }
-                    let Some(intv) = extract_string_arg(args) else {
-                        // Looks like an aggregation, but argument is not a single string
-                        return ControlFlow::Break(Error::InvalidAggregationSyntax(
-                            table_name.to_string(),
-                        ));
-                    };
-                    let Some(intv) = intv.parse::<AggregationInterval>().ok() else {
-                        return ControlFlow::Break(Error::UnknownAggregationInterval(
-                            table_name.to_string(),
-                            intv,
-                        ));
-                    };
-
-                    let Some(table) = self.layout.aggregation_table(table_name.as_str(), intv)
-                    else {
-                        return self.validate_function_name(name);
-                    };
-                    table
+                    if table_name.as_str() == "only"
+                        && let ObjectNamePart::Identifier(ident) = &mut name.0[0]
+                        && ident.quote_style.is_none()
+                    {
+                        ident.value = table_name.as_str().to_string();
+                        ident.quote_style = Some('"');
+                    }
+                    return ControlFlow::Continue(());
                 }
-                (Some(table), None) => {
-                    if !table.object.is_object_type() {
-                        // Interfaces and aggregations can not be queried
-                        // with the table name directly
+
+                let table = match (self.layout.table(table_name.as_str()), args) {
+                    (None, None) => {
                         return ControlFlow::Break(Error::UnknownTable(table_name.to_string()));
                     }
-                    table
-                }
-            };
+                    (Some(_), Some(_)) => {
+                        // Table exists but has args, must be a function
+                        return self.validate_function_name(name);
+                    }
+                    (None, Some(args)) => {
+                        // Table does not exist but has args, is either an
+                        // aggregation table in the form <name>(<interval>) or
+                        // must be a function
 
-            // Change 'from table [as alias]' to 'from (select {columns} from table) as alias'
-            let columns = table
-                .columns
-                .iter()
-                .map(|column| column.name.quoted())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let query = if table.immutable {
-                format!(
-                    "select {columns} from {} where {} <= {}",
-                    table.qualified_name, BLOCK_COLUMN, self.block
-                )
-            } else {
-                format!(
-                    "select {columns} from {} where {} @> {}",
-                    table.qualified_name, BLOCK_RANGE_COLUMN, self.block
-                )
-            };
-            let Statement::Query(subquery) = Parser::parse_sql(&SQL_DIALECT, &query)
-                .unwrap()
-                .pop()
-                .unwrap()
-            else {
-                unreachable!();
-            };
-            let alias = alias.as_ref().map(|alias| alias.clone()).or_else(|| {
-                Some(TableAlias {
-                    name: Ident::new(table.name.as_str()),
-                    columns: vec![],
-                    explicit: true,
-                    at: None,
-                })
-            });
-            *table_factor = TableFactor::Derived {
-                lateral: false,
-                subquery,
-                alias,
-                sample: None,
-            };
+                        if !self.layout.has_aggregation(table_name.as_str()) {
+                            // Not an aggregation, must be a function
+                            return self.validate_function_name(name);
+                        }
+
+                        let TableFunctionArgs { args, settings } = args;
+                        if settings.is_some() {
+                            // We do not support settings on aggregation tables
+                            return ControlFlow::Break(Error::InvalidAggregationSyntax(
+                                table_name.to_string(),
+                            ));
+                        }
+                        let Some(intv) = extract_string_arg(args) else {
+                            // Looks like an aggregation, but argument is not a single string
+                            return ControlFlow::Break(Error::InvalidAggregationSyntax(
+                                table_name.to_string(),
+                            ));
+                        };
+                        let Some(intv) = intv.parse::<AggregationInterval>().ok() else {
+                            return ControlFlow::Break(Error::UnknownAggregationInterval(
+                                table_name.to_string(),
+                                intv,
+                            ));
+                        };
+
+                        let Some(table) = self.layout.aggregation_table(table_name.as_str(), intv)
+                        else {
+                            return self.validate_function_name(name);
+                        };
+                        table
+                    }
+                    (Some(table), None) => {
+                        if !table.object.is_object_type() {
+                            // Interfaces and aggregations can not be queried
+                            // with the table name directly
+                            return ControlFlow::Break(Error::UnknownTable(table_name.to_string()));
+                        }
+                        table
+                    }
+                };
+
+                // Change 'from table [as alias]' to 'from (select {columns} from table) as alias'
+                let columns = table
+                    .columns
+                    .iter()
+                    .map(|column| column.name.quoted())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let query = if table.immutable {
+                    format!(
+                        "select {columns} from {} where {} <= {}",
+                        table.qualified_name, BLOCK_COLUMN, self.block
+                    )
+                } else {
+                    format!(
+                        "select {columns} from {} where {} @> {}",
+                        table.qualified_name, BLOCK_RANGE_COLUMN, self.block
+                    )
+                };
+                let Statement::Query(subquery) = Parser::parse_sql(&SQL_DIALECT, &query)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                else {
+                    unreachable!();
+                };
+                let alias = alias.as_ref().map(|alias| alias.clone()).or_else(|| {
+                    Some(TableAlias {
+                        name: Ident::new(table.name.as_str()),
+                        columns: vec![],
+                        explicit: true,
+                        at: None,
+                    })
+                });
+                *table_factor = TableFactor::Derived {
+                    lateral: false,
+                    subquery,
+                    alias,
+                    sample: None,
+                };
+                ControlFlow::Continue(())
+            }
+            TableFactor::Function { name, alias, .. } => {
+                self.validate_table_alias(alias.as_ref())?;
+                self.validate_function_name(name)
+            }
+            TableFactor::Derived { alias, .. }
+            | TableFactor::NestedJoin { alias, .. }
+            | TableFactor::UNNEST { alias, .. } => self.validate_table_alias(alias.as_ref()),
+            TableFactor::TableFunction { .. }
+            | TableFactor::JsonTable { .. }
+            | TableFactor::OpenJsonTable { .. }
+            | TableFactor::Pivot { .. }
+            | TableFactor::Unpivot { .. }
+            | TableFactor::MatchRecognize { .. }
+            | TableFactor::XmlTable { .. }
+            | TableFactor::SemanticView { .. } => ControlFlow::Break(Error::UnsupportedTableFactor),
         }
-        ControlFlow::Continue(())
     }
 
-    /// Invoked for any function expressions that appear in the AST
-    fn pre_visit_expr(&mut self, _expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Function(function) = _expr {
-            return self.validate_function_name(&function.name);
+    /// Invoked for any expression that appears in the AST
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        match expr {
+            Expr::Function(function) => {
+                self.validate_function_name(&function.name)?;
+                if let FunctionArguments::List(list) = &function.args {
+                    for clause in &list.clauses {
+                        if let FunctionArgumentClause::JsonReturningClause(ret) = clause {
+                            self.validate_data_type(&ret.data_type)?;
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            Expr::Identifier(ident)
+                if ident.quote_style.is_none()
+                    && matches!(
+                        ident.value.to_ascii_lowercase().as_str(),
+                        "current_role" | "current_schema" | "system_user"
+                    ) =>
+            {
+                ControlFlow::Break(Error::UnknownFunction(ident.value.to_ascii_lowercase()))
+            }
+            Expr::BinaryOp {
+                op: BinaryOperator::PGCustomBinaryOperator(_) | BinaryOperator::Custom(_),
+                ..
+            } => ControlFlow::Break(Error::UnsupportedOperator),
+            Expr::Prefixed { .. } => ControlFlow::Break(Error::UnsupportedLiteral),
+            Expr::CompoundFieldAccess {
+                root, access_chain, ..
+            } => {
+                for step in access_chain {
+                    if let AccessExpr::Dot(Expr::Function(function)) = step {
+                        return ControlFlow::Break(Error::UnknownFunction(format!(
+                            "{}.{}",
+                            root, function.name
+                        )));
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }) => {
+                self.validate_data_type(data_type)
+            }
+            Expr::Convert {
+                data_type: Some(data_type),
+                ..
+            } => self.validate_data_type(data_type),
+            _ => ControlFlow::Continue(()),
         }
-        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<Self::Break> {
+        match &value.value {
+            Value::Number(_, _)
+            | Value::SingleQuotedString(_)
+            | Value::EscapedStringLiteral(_)
+            | Value::UnicodeStringLiteral(_)
+            | Value::Boolean(_)
+            | Value::Null => ControlFlow::Continue(()),
+            Value::DollarQuotedString(dqs) => {
+                let valid_tag = match &dqs.tag {
+                    None => true,
+                    Some(tag) => {
+                        let mut chars = tag.chars();
+                        chars
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    }
+                };
+                let delim = match &dqs.tag {
+                    Some(tag) => format!("${tag}$"),
+                    None => "$$".to_string(),
+                };
+                if !valid_tag || dqs.value.contains(&delim) {
+                    return ControlFlow::Break(Error::UnsupportedLiteral);
+                }
+                ControlFlow::Continue(())
+            }
+            Value::TripleSingleQuotedString(_)
+            | Value::TripleDoubleQuotedString(_)
+            | Value::SingleQuotedByteStringLiteral(_)
+            | Value::DoubleQuotedByteStringLiteral(_)
+            | Value::TripleSingleQuotedByteStringLiteral(_)
+            | Value::TripleDoubleQuotedByteStringLiteral(_)
+            | Value::SingleQuotedRawStringLiteral(_)
+            | Value::DoubleQuotedRawStringLiteral(_)
+            | Value::TripleSingleQuotedRawStringLiteral(_)
+            | Value::TripleDoubleQuotedRawStringLiteral(_)
+            | Value::NationalStringLiteral(_)
+            | Value::QuoteDelimitedStringLiteral(_)
+            | Value::NationalQuoteDelimitedStringLiteral(_)
+            | Value::HexStringLiteral(_)
+            | Value::DoubleQuotedString(_)
+            | Value::Placeholder(_) => ControlFlow::Break(Error::UnsupportedLiteral),
+        }
     }
 }

@@ -79,18 +79,18 @@ impl QueryStoreTrait for QueryStore {
             ));
         }
 
-        let mut conn = self
-            .store
-            .get_replica_conn(self.replica_id)
-            .await
-            .map_err(|e| QueryExecutionError::SqlError(format!("SQL error: {}", e)))?;
-
         let parser = self
             .sql_parser
             .as_ref()
             .map_err(|e| QueryExecutionError::SqlError(format!("SQL error: {}", e)))?;
 
         let sql = parser.parse_and_validate(sql)?;
+
+        let mut conn = self
+            .store
+            .get_replica_conn(self.replica_id)
+            .await
+            .map_err(|e| QueryExecutionError::SqlError(format!("SQL error: {}", e)))?;
 
         self.store.execute_sql(&mut conn, &sql).await
     }

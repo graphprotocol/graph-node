@@ -131,3 +131,221 @@
 - name: Quoted name in CTE
   sql: WITH "PG_USER" AS (SELECT 1) SELECT * FROM pg_user;
   err: Unknown table pg_user
+- name: TABLE statement forbidden
+  sql: (table pg_catalog.pg_class)
+  err: Only SELECT query is supported
+- name: TABLE in CTE forbidden
+  sql: with t as (table subgraphs.subgraph) select * from t
+  err: Only SELECT query is supported
+- name: TABLE in subquery forbidden
+  sql: select * from (table sgd0815.token) as t
+  err: Only SELECT query is supported
+- name: TABLE in UNION forbidden
+  sql: select id from token union all table pg_catalog.pg_class
+  err: Only SELECT query is supported
+- name: LATERAL pg_sleep forbidden
+  sql: select * from swap, lateral pg_sleep(5)
+  err: Unknown or unsupported function pg_sleep
+- name: LATERAL set_config forbidden
+  sql: select * from swap, lateral set_config('statement_timeout', '0', false)
+  err: Unknown or unsupported function set_config
+- name: LATERAL pg_terminate_backend forbidden
+  sql: select * from swap, lateral pg_terminate_backend(1)
+  err: Unknown or unsupported function pg_terminate_backend
+- name: LATERAL query_to_xml forbidden
+  sql: select * from swap, lateral query_to_xml('select 1', true, false, '')
+  err: Unknown or unsupported function query_to_xml
+- name: LATERAL qualified function forbidden
+  sql: select * from swap, lateral pg_catalog.generate_series(1, 2)
+  err: Unknown or unsupported function pg_catalog.generate_series
+- name: LATERAL allowed function permitted
+  sql: select token.id, gs from token, lateral generate_series(1, 2) as gs
+  ok: >
+    SELECT token.id, gs
+      FROM (SELECT "id", "address", "symbol", "name", "decimals" FROM "sgd0815"."token" WHERE block_range @> 2147483647) AS token,
+           LATERAL generate_series(1, 2) AS gs
+- name: LATERAL allowed function with forbidden argument
+  sql: select * from swap, lateral generate_series(1, pg_sleep(5))
+  err: Unknown or unsupported function pg_sleep
+- name: UNNEST with forbidden argument
+  sql: select * from swap, unnest(array[pg_sleep(5)])
+  err: Unknown or unsupported function pg_sleep
+- name: XMLTABLE forbidden
+  sql: select * from xmltable('//x' passing '<x/>' columns a text path '.')
+  err: Unsupported table expression
+- name: FOR UPDATE forbidden
+  sql: select id from token for update
+  err: Row locking clauses are not supported
+- name: FOR SHARE forbidden
+  sql: select id from token for share
+  err: Row locking clauses are not supported
+- name: FOR UPDATE in CTE forbidden
+  sql: with t as (select id from token for update) select * from t
+  err: Row locking clauses are not supported
+- name: SELECT INTO forbidden
+  sql: select id into evil_table from token
+  err: Only SELECT query is supported
+- name: table_to_xml forbidden
+  sql: select table_to_xml('subgraphs.subgraph', true, false, '')
+  err: Unknown or unsupported function table_to_xml
+- name: ts_rewrite forbidden
+  sql: select ts_rewrite('a'::tsquery, 'select 1')
+  err: Unknown or unsupported function ts_rewrite
+- name: cursor_to_xml forbidden
+  sql: select cursor_to_xml('c', 1, true, false, '')
+  err: Unknown or unsupported function cursor_to_xml
+- name: JOIN LATERAL forbidden function
+  sql: select * from swap join lateral pg_sleep(5) on true
+  err: Unknown or unsupported function pg_sleep
+- name: NestedJoin with LATERAL forbidden function
+  sql: select * from (swap join lateral pg_sleep(5) on true)
+  err: Unknown or unsupported function pg_sleep
+- name: LATERAL derived TABLE forbidden
+  sql: select * from swap, lateral (table pg_catalog.pg_class) as t
+  err: Only SELECT query is supported
+- name: LATERAL derived FOR SHARE forbidden
+  sql: select * from swap, lateral (select id from token for share) as t
+  err: Row locking clauses are not supported
+- name: NationalStringLiteral forbidden
+  sql: "select N''') as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --'"
+  err: Unsupported literal expression
+- name: HexStringLiteral forbidden
+  sql: "select X'0'') as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --'"
+  err: Unsupported literal expression
+- name: SingleQuotedByteStringLiteral forbidden
+  sql: "select B'0'') as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --'"
+  err: Unsupported literal expression
+- name: Custom type string modifier forbidden
+  sql: "select 'a'::bpchar('1)) as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --')"
+  err: Unsupported type modifier
+- name: Custom array type string modifier forbidden
+  sql: "select array['a']::bpchar('1)) union all select 1 --')[]"
+  err: Unsupported type modifier
+- name: Custom type numeric modifier allowed
+  sql: "select 'a'::bpchar(10)"
+  ok: "SELECT 'a'::bpchar(10)"
+- name: Custom PG operator forbidden
+  sql: 'select 1 operator("pg_catalog"".+ ) 1 ) as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --") 2'
+  err: Unsupported operator expression
+- name: Dollar-quoted string with digit tag forbidden
+  sql: "select $1$hello$1$"
+  err: Unsupported literal expression
+- name: Dollar-quoted string with identifier tag allowed
+  sql: "select $tag$hello$tag$"
+  ok: "SELECT $tag$hello$tag$"
+- name: Non-recursive CTE self-reference to pg_class forbidden
+  sql: with pg_class as (select relname from pg_class) select * from pg_class
+  err: Unknown table pg_class
+- name: Non-recursive CTE self-reference to deployment_schemas forbidden
+  sql: with deployment_schemas as (select * from deployment_schemas) select * from deployment_schemas
+  err: Unknown table deployment_schemas
+- name: Non-recursive CTE forward-reference forbidden
+  sql: with a as (select * from pg_class), pg_class as (select 1) select * from a
+  err: Unknown table pg_class
+- name: Non-recursive CTE shadowing deployment table rewrites inner reference
+  sql: with token as (select id from token) select id from token
+  ok: >
+    WITH token AS (
+      SELECT id FROM (SELECT "id", "address", "symbol", "name", "decimals" FROM "sgd0815"."token" WHERE block_range @> 2147483647) AS token
+    ) SELECT id FROM token
+- name: Chained non-recursive CTEs allowed
+  sql: with a as (select id from token), b as (select id from a) select id from b
+  ok: >
+    WITH a AS (
+      SELECT id FROM (SELECT "id", "address", "symbol", "name", "decimals" FROM "sgd0815"."token" WHERE block_range @> 2147483647) AS token
+    ), b AS (
+      SELECT id FROM a
+    ) SELECT id FROM b
+- name: Recursive CTE allowed
+  sql: with recursive r as (select 1 as n union all select n + 1 from r where n < 5) select n from r
+  ok: WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r
+- name: CURRENT_ROLE forbidden
+  sql: select current_role
+  err: Unknown or unsupported function current_role
+- name: CURRENT_SCHEMA forbidden
+  sql: select CURRENT_SCHEMA
+  err: Unknown or unsupported function current_schema
+- name: SYSTEM_USER forbidden
+  sql: select system_user
+  err: Unknown or unsupported function system_user
+- name: setseed forbidden
+  sql: select setseed(0.5)
+  err: Unknown or unsupported function setseed
+- name: Custom binary operator with block comment start forbidden
+  sql: "select 1 </* 2, '*/ 2 ) as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --'"
+  err: Unsupported operator expression
+- name: Custom binary operator with line comment start forbidden
+  sql: "select 1 |-- 2"
+  err: Unsupported operator expression
+- name: Unicode Kelvin sign CTE does not match ASCII pg_locks
+  sql: "with pg_locKs as (select 1) select * from pg_locks"
+  err: Unknown table pg_locks
+- name: Optimizer block hint forbidden
+  sql: "select /*+ Set(statement_timeout 0) */ id from token"
+  err: Only SELECT query is supported
+- name: Optimizer line hint forbidden
+  sql: "select --+ foo\n1"
+  err: Only SELECT query is supported
+- name: Non-constant OFFSET without LIMIT forbidden
+  sql: "select id from token offset (select 1)"
+  err: Only constant numbers are supported for LIMIT and OFFSET
+- name: regclass cast forbidden
+  sql: "select 1259::regclass"
+  err: Unsupported data type
+- name: regrole cast forbidden
+  sql: "select 10::regrole"
+  err: Unsupported data type
+- name: regnamespace cast forbidden
+  sql: "select 2200::regnamespace"
+  err: Unsupported data type
+- name: schema-qualified regrole cast forbidden
+  sql: "select 10::pg_catalog.regrole"
+  err: Unsupported data type
+- name: regrole array cast forbidden
+  sql: "select array[10]::regrole[]"
+  err: Unsupported data type
+- name: internal _regrole cast forbidden
+  sql: "select '{10}'::_regrole"
+  err: Unsupported data type
+- name: prefixed _regrole literal forbidden
+  sql: "select _regrole '{10}'"
+  err: Unsupported literal expression
+- name: schema-qualified composite type cast forbidden
+  sql: "select to_jsonb(json_populate_record(null::subgraphs.subgraph, '{}'))"
+  err: Unsupported data type
+- name: json_object RETURNING custom type string modifier forbidden
+  sql: "select json_object('a': 1 returning bpchar('foo'))"
+  err: Unsupported type modifier
+- name: json_object RETURNING regrole forbidden
+  sql: "select json_object('a': 1 returning regrole)"
+  err: Unsupported data type
+- name: FOR JSON clause forbidden
+  sql: "select id from token for json path"
+  err: Only SELECT query is supported
+- name: regdatabase cast forbidden
+  sql: "select 1::regdatabase"
+  err: Unsupported data type
+- name: internal _regdatabase cast forbidden
+  sql: "select '{1}'::_regdatabase"
+  err: Unsupported data type
+- name: aclitem cast forbidden
+  sql: "select 'postgres=r/postgres'::aclitem"
+  err: Unsupported data type
+- name: internal _aclitem cast forbidden
+  sql: "select '{postgres=r/postgres}'::_aclitem"
+  err: Unsupported data type
+- name: schema-qualified subscripted function call forbidden
+  sql: "select pg_catalog.string_to_array('a,b', ',')[1]"
+  err: Unknown or unsupported function pg_catalog.string_to_array
+- name: CTE named only with implicit alias is quoted and explicit AS
+  sql: "with only as (select 1) select * from only pg_class"
+  ok: 'WITH only AS (SELECT 1) SELECT * FROM "only" AS pg_class'
+- name: Quoted CTE named only with unquoted reference is quoted and explicit AS
+  sql: 'with "only" as (select 1) select * from only deployment_schemas'
+  ok: 'WITH "only" AS (SELECT 1) SELECT * FROM "only" AS deployment_schemas'
+- name: CTE named only with explicit AS alias is quoted
+  sql: "with only as (select 1) select * from only as pg_class"
+  ok: 'WITH only AS (SELECT 1) SELECT * FROM "only" AS pg_class'
+- name: Backslash-quote string literal rejected by AST round-trip check
+  sql: "select '\\'') as sub union all select to_jsonb(pg_class.*) from pg_catalog.pg_class --'"
+  err: Rendered SQL failed validation round-trip

@@ -27,7 +27,14 @@ impl Parser {
             .first()
             .ok_or_else(|| anyhow!("No SQL statements found"))?;
 
-        Ok(statement.to_string())
+        let rendered = statement.to_string();
+        let reparsed = sqlparser::parser::Parser::parse_sql(&SQL_DIALECT, &rendered)
+            .map_err(|_| anyhow!("Rendered SQL failed validation round-trip"))?;
+        if reparsed.len() != 1 || &reparsed[0] != statement {
+            return Err(anyhow!("Rendered SQL failed validation round-trip"));
+        }
+
+        Ok(rendered)
     }
 }
 

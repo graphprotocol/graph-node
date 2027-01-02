@@ -39,7 +39,6 @@ lazy_static! {
 
             // Random Functions see https://www.postgresql.org/docs/14/functions-math.html#FUNCTIONS-MATH-RANDOM-TABLE
             "random", // Returns a random value in the range 0.0 <= x < 1.0
-            "setseed", // Sets the seed for subsequent random() calls; argument must be between -1.0 and 1.0, inclusive
 
             // Trigonometric Functions see https://www.postgresql.org/docs/14/functions-math.html#FUNCTIONS-MATH-TRIG-TABLE
             "acos", // Arc cosine, result in radians
@@ -235,7 +234,6 @@ lazy_static! {
             "ts_headline", // Displays, in an abbreviated form, the match(es) for the query in the document, which must be raw text not a tsvector.
             "ts_rank", // Computes a score showing how well the vector matches the query. See Section 12.3.3 for details.
             "ts_rank_cd", // Computes a score showing how well the vector matches the query, using a cover density algorithm. See Section 12.3.3 for details.
-            "ts_rewrite", // Replaces occurrences of target with substitute within the query. See Section
             "tsquery_phrase", // Constructs a phrase query that searches for matches of query1 and query2 at successive lexemes (same as <-> operator).
             "tsvector_to_array", // Converts a tsvector to an array of lexemes.
 
@@ -261,9 +259,6 @@ lazy_static! {
             "xml_is_well_formed_document", // Checks whether the argument is a well-formed XML document.
             "xpath", // Evaluates the XPath 1.0 expression xpath (given as text) against the XML value xml.
             "xpath_exists", // Evaluates the XPath 1.0 expression xpath (given as text) against the XML value xml, and returns true if the expression selects at least one node, otherwise false.
-            "xmltable", // Expands an XML value into a table whose columns match the rowtype defined by the function's parameter list.
-            "table_to_xml", // Converts a table to XML.
-            "cursor_to_xml", // Converts a cursor to XML.
 
                 // JSON and JSONB creation functions see https://www.postgresql.org/docs/14/functions-json.html#FUNCTIONS-JSON-CREATION-TABLE
             "to_json", // Converts any SQL value to JSON.
